@@ -1,4 +1,6 @@
 import { deriveSystemSecurityLevel } from './combat';
+import { assignRegionalFactionAndStation } from './factions';
+import { assignSystemPhenomena } from './phenomena';
 import type { EconomyType, StarSystem } from './types';
 
 export const MAX_JUMP_RANGE_LY = 7.0;
@@ -31,15 +33,6 @@ const SUN_PALETTES = [
   { core: 0xfee2e2, corona: 0xf87171, light: 0xfecaca, css: '#f87171' }, // Crimson M-type
   { core: 0xfef9c3, corona: 0xfde047, light: 0xfef08a, css: '#fde047' }, // Bright F-type
   { core: 0xd1fae5, corona: 0x5eead4, light: 0xccfbf1, css: '#5eead4' }, // Teal White Dwarf
-];
-
-const INHABITANTS = [
-  'Human Colonials',
-  'Orbital Guilds',
-  'Free Traders Union',
-  'Mining Consortium',
-  'Cybernetic Collective',
-  'Agrarian League',
 ];
 
 function mulberry32(seed: number): () => number {
@@ -122,6 +115,210 @@ export function findDistressRescueSystem(
   return candidates[0];
 }
 
+export interface RouteHopLeg {
+  hopIndex: number;
+  from: StarSystem;
+  to: StarSystem;
+  distanceLY: number;
+  fuelBeforeLY: number;
+  fuelAfterLY: number;
+  needsRefuelAtFrom: boolean;
+  fromIsBlackHole: boolean;
+  fromCanSolarScoop: boolean;
+  toIsAnarchy: boolean;
+}
+
+export interface MultiHopRoutePlan {
+  reachable: boolean;
+  startSystemId: string;
+  destinationSystemId: string;
+  systems: StarSystem[];
+  legs: RouteHopLeg[];
+  totalJumps: number;
+  totalDistanceLY: number;
+  nextHopSystem: StarSystem | null;
+  refuelStopsRequired: number;
+  hasBlackHoleStop: boolean;
+  hasAnarchyStop: boolean;
+  reason?: string;
+}
+
+function roundedDistanceLY(a: StarSystem, b: StarSystem): number {
+  return Math.round(distanceLY(a, b) * 10) / 10;
+}
+
+export function planMultiHopRoute(
+  start: StarSystem,
+  destination: StarSystem,
+  systems: StarSystem[],
+  initialFuelLY: number,
+  maxFuelLY = MAX_JUMP_RANGE_LY,
+  discoveredSystemIds: string[] = ['sys-0'],
+  hasFuelScoop = false
+): MultiHopRoutePlan {
+  if (start.id === destination.id) {
+    return {
+      reachable: false,
+      startSystemId: start.id,
+      destinationSystemId: destination.id,
+      systems: [start],
+      legs: [],
+      totalJumps: 0,
+      totalDistanceLY: 0,
+      nextHopSystem: null,
+      refuelStopsRequired: 0,
+      hasBlackHoleStop: false,
+      hasAnarchyStop: false,
+      reason: 'CURRENT SYSTEM',
+    };
+  }
+
+  const maxRange = Math.max(0.5, maxFuelLY);
+  const byId = new Map<string, StarSystem>();
+  for (const s of systems) byId.set(s.id, s);
+  if (!byId.has(start.id)) byId.set(start.id, start);
+  if (!byId.has(destination.id)) byId.set(destination.id, destination);
+
+  const JUMP_WEIGHT = 100;
+  const heuristic = (node: StarSystem): number => {
+    const raw = distanceLY(node, destination);
+    if (raw <= 0.001) return 0;
+    const minExtraJumps = Math.floor(Math.max(0, raw - 0.05) / (maxRange + 0.05));
+    return minExtraJumps * JUMP_WEIGHT + Math.max(0, raw - 0.4);
+  };
+
+  const openSet = new Set<string>([start.id]);
+  const closedSet = new Set<string>();
+  const cameFrom = new Map<string, string>();
+  const gScore = new Map<string, number>([[start.id, 0]]);
+  const fScore = new Map<string, number>([[start.id, heuristic(start)]]);
+
+  let found = false;
+  while (openSet.size > 0) {
+    let currentId: string | null = null;
+    let bestF = Infinity;
+    for (const id of openSet) {
+      const f = fScore.get(id) ?? Infinity;
+      if (f < bestF) {
+        bestF = f;
+        currentId = id;
+      }
+    }
+    if (!currentId) break;
+    if (currentId === destination.id) {
+      found = true;
+      break;
+    }
+
+    openSet.delete(currentId);
+    closedSet.add(currentId);
+
+    const currentNode = byId.get(currentId)!;
+    const currentG = gScore.get(currentId) ?? Infinity;
+
+    for (const neighbor of systems) {
+      if (neighbor.id === currentId || closedSet.has(neighbor.id)) continue;
+      const legDist = roundedDistanceLY(currentNode, neighbor);
+      if (legDist > maxRange) continue;
+
+      const tentativeG = currentG + JUMP_WEIGHT + legDist;
+      const existingG = gScore.get(neighbor.id) ?? Infinity;
+      if (tentativeG + 1e-6 < existingG) {
+        cameFrom.set(neighbor.id, currentId);
+        gScore.set(neighbor.id, tentativeG);
+        fScore.set(neighbor.id, tentativeG + heuristic(neighbor));
+        openSet.add(neighbor.id);
+      }
+    }
+  }
+
+  if (!found) {
+    return {
+      reachable: false,
+      startSystemId: start.id,
+      destinationSystemId: destination.id,
+      systems: [start],
+      legs: [],
+      totalJumps: 0,
+      totalDistanceLY: 0,
+      nextHopSystem: null,
+      refuelStopsRequired: 0,
+      hasBlackHoleStop: false,
+      hasAnarchyStop: false,
+      reason: `NO ROUTE WITHIN ${maxRange.toFixed(1)} LY HOP LIMIT`,
+    };
+  }
+
+  const path: StarSystem[] = [];
+  let cursor: string | undefined = destination.id;
+  while (cursor) {
+    const node = byId.get(cursor);
+    if (node) path.unshift(node);
+    cursor = cameFrom.get(cursor);
+  }
+
+  const discoveredSet = new Set(discoveredSystemIds);
+  const legs: RouteHopLeg[] = [];
+  let simulatedFuel = Math.max(0, Math.min(maxRange, initialFuelLY));
+  let totalDistance = 0;
+  let refuelStopsRequired = 0;
+  let hasBlackHoleStop = false;
+  let hasAnarchyStop = false;
+
+  for (let i = 0; i < path.length - 1; i++) {
+    const from = path[i];
+    const to = path[i + 1];
+    const legDist = roundedDistanceLY(from, to);
+    totalDistance += legDist;
+
+    const fuelBeforeLY = Math.round(simulatedFuel * 10) / 10;
+    const needsRefuelAtFrom = simulatedFuel + 0.001 < legDist;
+    if (needsRefuelAtFrom) {
+      refuelStopsRequired += 1;
+      simulatedFuel = maxRange;
+    }
+
+    const fuelAfterLY = Math.max(0, Math.round((simulatedFuel - legDist) * 10) / 10);
+    simulatedFuel = fuelAfterLY;
+
+    const fromIsBlackHole = discoveredSet.has(from.id) && from.stellarClass === 'black_hole';
+    if (fromIsBlackHole && (i > 0 || needsRefuelAtFrom)) {
+      hasBlackHoleStop = true;
+    }
+    const toIsAnarchy = to.securityLevel === 'Anarchy';
+    if (toIsAnarchy) {
+      hasAnarchyStop = true;
+    }
+
+    legs.push({
+      hopIndex: i + 1,
+      from,
+      to,
+      distanceLY: legDist,
+      fuelBeforeLY,
+      fuelAfterLY,
+      needsRefuelAtFrom,
+      fromIsBlackHole,
+      fromCanSolarScoop: hasFuelScoop && !fromIsBlackHole,
+      toIsAnarchy,
+    });
+  }
+
+  return {
+    reachable: true,
+    startSystemId: start.id,
+    destinationSystemId: destination.id,
+    systems: path,
+    legs,
+    totalJumps: legs.length,
+    totalDistanceLY: Math.round(totalDistance * 10) / 10,
+    nextHopSystem: legs[0]?.to ?? null,
+    refuelStopsRequired,
+    hasBlackHoleStop,
+    hasAnarchyStop,
+  };
+}
+
 export function generateGalaxySector(seed = 1984): StarSystem[] {
   const rand = mulberry32(seed);
   const systems: StarSystem[] = [];
@@ -171,25 +368,69 @@ export function generateGalaxySector(seed = 1984): StarSystem[] {
     else if (economy === 'Rich Industrial') techLevel = 7 + Math.floor(rand() * 4);
     else if (economy === 'Poor Agricultural') techLevel = 1 + Math.floor(rand() * 4);
 
-    const sun =
+    const phenomena = assignSystemPhenomena(i, economy, seed);
+
+    let sun =
       i === 0
         ? SUN_PALETTES[0]
         : SUN_PALETTES[Math.floor(rand() * SUN_PALETTES.length)];
 
+    if (phenomena.stellarClass === 'black_hole') {
+      sun = {
+        core: 0x05030a,
+        corona: 0xf59e0b,
+        light: 0xc4b5fd,
+        css: '#a855f7',
+      };
+    } else if (phenomena.stellarClass === 'pulsar') {
+      sun = {
+        core: 0xf0f9ff,
+        corona: 0x38bdf8,
+        light: 0xbae6fd,
+        css: '#38bdf8',
+      };
+    }
+
+    const clampedTech = Math.min(12, Math.max(1, techLevel));
+    const securityLevel = deriveSystemSecurityLevel(economy, clampedTech);
+    const roundedX = Math.round(x * 10) / 10;
+    const roundedY = Math.round(y * 10) / 10;
+    const sysName = SYSTEM_NAMES[i] ?? `Sector-${i}`;
+    const regional = assignRegionalFactionAndStation(
+      {
+        index: i,
+        name: sysName,
+        x: roundedX,
+        y: roundedY,
+        economy,
+        techLevel: clampedTech,
+        securityLevel,
+        stellarClass: phenomena.stellarClass,
+      },
+      seed
+    );
+
     systems.push({
       id: `sys-${i}`,
       index: i,
-      name: SYSTEM_NAMES[i] ?? `Sector-${i}`,
-      x: Math.round(x * 10) / 10,
-      y: Math.round(y * 10) / 10,
+      name: sysName,
+      x: roundedX,
+      y: roundedY,
       sunColorHex: sun.core,
       sunCoronaHex: sun.corona,
       sunLightHex: sun.light,
       sunCssColor: sun.css,
-      techLevel: Math.min(12, Math.max(1, techLevel)),
+      techLevel: clampedTech,
       economy,
-      securityLevel: deriveSystemSecurityLevel(economy, Math.min(12, Math.max(1, techLevel))),
-      inhabitants: INHABITANTS[i % INHABITANTS.length],
+      securityLevel,
+      inhabitants: regional.faction,
+      faction: regional.faction,
+      stationArchetype: regional.stationArchetype,
+      stationName: regional.stationName,
+      stellarClass: phenomena.stellarClass,
+      anomalyType: phenomena.anomalyType,
+      anomalyName: phenomena.anomalyName,
+      anomalyPaletteHex: phenomena.anomalyPaletteHex,
     });
   }
 

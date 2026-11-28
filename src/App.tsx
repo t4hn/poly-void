@@ -11,7 +11,24 @@ import { TitleOverlay } from './components/TitleOverlay';
 import { type SaleToast, TradingModal } from './components/TradingModal';
 import { SpaceSimEngine } from './game/SpaceSimEngine';
 import { getCombatRankProgress } from './game/combat';
-import { generateGalaxySector } from './game/galaxy';
+import {
+  abandonContract,
+  acceptContract,
+  advanceBountyContractKill,
+  advanceMiningContracts,
+  advanceSurveyContracts,
+  claimContractReward,
+  generateBulletinBoard,
+  getActiveContracts,
+  refreshBulletinBoardForDocking,
+} from './game/contracts';
+import {
+  distanceLY,
+  generateGalaxySector,
+  planMultiHopRoute,
+} from './game/galaxy';
+import { getFactionStanding } from './game/factions';
+import { markSystemDiscovered } from './game/phenomena';
 import {
   clearSavedGame,
   loadGameFromStorage,
@@ -20,6 +37,7 @@ import {
   saveSettingsToStorage,
   type PilotSettings,
 } from './game/saveState';
+import { DEFAULT_SHIP_ID, getShipClassSpec } from './game/ships';
 import {
   applyEmergencyDistressJump,
   applyEscapePodEjection,
@@ -31,27 +49,38 @@ import {
   createInitialTradingState,
   createStationMarket,
   getCargoUsed,
+  grantFactionReputation,
   purchaseCargoExtension,
   purchaseFuelScoop,
   purchasePulseLaserMk2,
   purchaseShieldBooster,
+  purchaseShipClass,
+  recordVisitedMarket,
   refuelShip,
   repairHull,
   sellCommodity,
 } from './game/trading';
 import { applyHudThemeToDocument } from './game/themes';
-import type { GamePhase, HudSnapshot, HudThemeId, StarSystem, TradingState } from './game/types';
+import type {
+  GamePhase,
+  HudSnapshot,
+  HudThemeId,
+  ShipClassId,
+  StarSystem,
+  TradingState,
+} from './game/types';
 
 function createInitialHud(
   initialSystem: StarSystem,
   initialTrading: TradingState,
   initialSettings: PilotSettings
 ): HudSnapshot {
+  const initialShip = getShipClassSpec(initialTrading.shipId);
   return {
     phase: 'title',
     isDocked: false,
     speedMps: 0,
-    maxSpeedMps: 240,
+    maxSpeedMps: initialShip.maxSpeedMps,
     throttle: 0.18,
     cruiseActive: false,
     canEngageCruise: true,
@@ -70,6 +99,13 @@ function createInitialHud(
     currentSystemName: initialSystem.name,
     currentSystemEconomy: initialSystem.economy,
     currentSystemSecurity: initialSystem.securityLevel,
+    currentSystemFaction: initialSystem.faction,
+    currentStationArchetype: initialSystem.stationArchetype,
+    currentStationName: initialSystem.stationName,
+    currentStellarClass: initialSystem.stellarClass,
+    currentAnomalyType: initialSystem.anomalyType,
+    currentAnomalyName: initialSystem.anomalyName ?? null,
+    gravityPullPct: 0,
     selectedJumpSystemName: null,
     selectedJumpDistanceLY: null,
     canJumpSelected: false,
@@ -79,6 +115,8 @@ function createInitialHud(
     hyperspaceFlash: 0,
     isScoopingFuel: false,
     sunDistanceMeters: 40000,
+    shipId: initialShip.id,
+    shipName: initialShip.name,
     upgrades: { ...initialTrading.upgrades },
     asteroidsCleared: 0,
     pirateKills: initialTrading.pirateKills,
@@ -111,6 +149,7 @@ function createInitialHud(
       statusLabel: 'STANDBY — APPROACH BAY',
     },
     alertMessage: null,
+    activeContracts: getActiveContracts(initialTrading),
   };
 }
 
@@ -126,15 +165,32 @@ export default function App() {
     }
     const restored = loadGameFromStorage(galaxySector);
     if (restored) {
+      const hasBoard =
+        restored.trading.availableContracts &&
+        restored.trading.availableContracts.length > 0 &&
+        restored.trading.contractsSystemId === restored.system.id;
+      const hydratedTrading = hasBoard
+        ? restored.trading
+        : refreshBulletinBoardForDocking(restored.trading, restored.system, galaxySector, 1);
       return {
-        trading: restored.trading,
+        trading: hydratedTrading,
         system: restored.system,
         savedAt: restored.savedAt,
         hasSavedLog: true,
       };
     }
+    const fresh = createInitialTradingState(defaultSystem);
     return {
-      trading: createInitialTradingState(defaultSystem),
+      trading: {
+        ...fresh,
+        availableContracts: generateBulletinBoard(
+          defaultSystem,
+          galaxySector,
+          1,
+          fresh.cargoCapacity
+        ),
+        contractsSystemId: defaultSystem.id,
+      },
       system: defaultSystem,
       savedAt: null as number | null,
       hasSavedLog: false,
@@ -159,7 +215,8 @@ export default function App() {
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(initialSession.savedAt);
   const [hasSavedLog, setHasSavedLog] = useState<boolean>(initialSession.hasSavedLog);
   const [starMapOpen, setStarMapOpen] = useState(false);
-  const [selectedJumpSystemId, setSelectedJumpSystemId] = useState<string | null>(null);
+  const [selectedMapSystemId, setSelectedMapSystemId] = useState<string | null>(null);
+  const [routeDestinationId, setRouteDestinationId] = useState<string | null>(null);
   const [escapePodSummary, setEscapePodSummary] = useState<{
     systemName: string;
     lostCargoTons: number;
@@ -168,19 +225,64 @@ export default function App() {
   const marketSeedRef = useRef(1);
   const tradingRef = useRef(trading);
   tradingRef.current = trading;
+  const routeDestinationIdRef = useRef<string | null>(routeDestinationId);
+  routeDestinationIdRef.current = routeDestinationId;
 
   const currentSystem = useMemo(
     () => galaxySector.find((s) => s.id === trading.systemId) ?? defaultSystem,
     [galaxySector, defaultSystem, trading.systemId]
   );
 
-  const selectedJumpSystem = useMemo(
+  const selectedMapSystem = useMemo(
     () =>
-      selectedJumpSystemId
-        ? galaxySector.find((s) => s.id === selectedJumpSystemId) ?? null
+      selectedMapSystemId
+        ? galaxySector.find((s) => s.id === selectedMapSystemId) ?? null
         : null,
-    [galaxySector, selectedJumpSystemId]
+    [galaxySector, selectedMapSystemId]
   );
+
+  const routeDestSystem = useMemo(
+    () =>
+      routeDestinationId
+        ? galaxySector.find((s) => s.id === routeDestinationId) ?? null
+        : null,
+    [galaxySector, routeDestinationId]
+  );
+
+  const activeRoutePlan = useMemo(() => {
+    if (!routeDestSystem || routeDestSystem.id === currentSystem.id) return null;
+    return planMultiHopRoute(
+      currentSystem,
+      routeDestSystem,
+      galaxySector,
+      trading.fuel,
+      trading.maxFuel,
+      trading.discoveredSystemIds ?? ['sys-0'],
+      trading.upgrades.fuelScoop
+    );
+  }, [
+    currentSystem,
+    routeDestSystem,
+    galaxySector,
+    trading.fuel,
+    trading.maxFuel,
+    trading.discoveredSystemIds,
+    trading.upgrades.fuelScoop,
+  ]);
+
+  const selectedJumpSystem = useMemo(() => {
+    if (activeRoutePlan?.reachable && activeRoutePlan.nextHopSystem) {
+      return activeRoutePlan.nextHopSystem;
+    }
+    if (
+      selectedMapSystem &&
+      selectedMapSystem.id !== currentSystem.id &&
+      distanceLY(currentSystem, selectedMapSystem) <= trading.maxFuel
+    ) {
+      return selectedMapSystem;
+    }
+    return null;
+  }, [activeRoutePlan, selectedMapSystem, currentSystem, trading.maxFuel]);
 
   const persistSave = useCallback(
     (nextState: TradingState) => {
@@ -197,6 +299,14 @@ export default function App() {
   const syncEngineTrading = useCallback(
     (next: TradingState) => {
       const sys = galaxySector.find((s) => s.id === next.systemId) ?? defaultSystem;
+      const enrichedContracts = getActiveContracts(next).map((c) =>
+        c.type === 'haulage' && c.commodityId
+          ? {
+              ...c,
+              progress: Math.min(c.targetCount, next.cargo[c.commodityId] ?? 0),
+            }
+          : c
+      );
       engineRef.current?.syncTradingMeta({
         credits: next.credits,
         cargoUsed: getCargoUsed(next.cargo),
@@ -204,9 +314,12 @@ export default function App() {
         fuel: next.fuel,
         maxFuel: next.maxFuel,
         hull: next.hull,
+        shipId: next.shipId ?? DEFAULT_SHIP_ID,
         pirateKills: next.pirateKills,
         upgrades: next.upgrades ?? createDefaultUpgrades(),
         system: sys,
+        activeContracts: enrichedContracts,
+        factionReputation: next.factionReputation,
       });
     },
     [galaxySector, defaultSystem]
@@ -248,28 +361,98 @@ export default function App() {
         setTradeFeedback(null);
         setTrading((prev) => {
           const sys = galaxySector.find((s) => s.id === prev.systemId) ?? defaultSystem;
-          const nextState: TradingState = {
+          const updatedMarket: TradingState = {
             ...prev,
             market: createStationMarket(sys, marketSeedRef.current),
           };
+          const refreshedBoard = refreshBulletinBoardForDocking(
+            updatedMarket,
+            sys,
+            galaxySector,
+            marketSeedRef.current
+          );
+          const nextState = recordVisitedMarket(refreshedBoard, sys);
+          syncEngineTrading(nextState);
           persistSave(nextState);
           return nextState;
         });
       },
-      onCanisterCollected: (commodityId, units, bountyCredits) => {
+      onCanisterCollected: (commodityId, units, bountyCredits, isPirateCargo) => {
         setTrading((prev) => {
           const res = collectSalvageOre(prev, commodityId, units, bountyCredits);
-          syncEngineTrading(res.state);
-          return res.state;
+          let nextState = res.state;
+          if (!isPirateCargo) {
+            const miningRes = advanceMiningContracts(nextState, nextState.systemId, 1);
+            nextState = miningRes.state;
+            if (miningRes.newlyReadyContracts.length > 0) {
+              engineRef.current?.audio.playBountyChime(false);
+              engineRef.current?.setAlert(
+                `ASSAY QUOTA COMPLETE — DOCK TO CLAIM +${miningRes.newlyReadyContracts[0].rewardCredits.toFixed(0)} Cr`,
+                3.4
+              );
+            }
+          }
+          syncEngineTrading(nextState);
+          return nextState;
         });
       },
-      onPirateDestroyed: (_pirateName, bountyCr) => {
+      onPirateDestroyed: (_pirateName, bountyCr, missionContractId) => {
         setTrading((prev) => {
           const res = awardPirateBounty(prev, bountyCr);
-          engineRef.current?.audio.playBountyChime(res.promoted);
-          syncEngineTrading(res.state);
-          persistSave(res.state);
-          return res.state;
+          let nextState = res.state;
+          let contractCompleted = false;
+          let standingPromoted = false;
+          const sys = galaxySector.find((s) => s.id === prev.systemId) ?? defaultSystem;
+
+          if (sys.faction !== 'The Unaligned' && sys.securityLevel !== 'Anarchy') {
+            const patrolRep = grantFactionReputation(nextState, sys.faction, 5);
+            nextState = patrolRep.state;
+            if (patrolRep.promoted) {
+              standingPromoted = true;
+            }
+          }
+
+          if (missionContractId) {
+            const activeMission = getActiveContracts(nextState).find(
+              (c) => c.id === missionContractId
+            );
+            const issuerSys =
+              (activeMission
+                ? galaxySector.find((s) => s.id === activeMission.issuerSystemId)
+                : null) ?? sys;
+            const issuerFaction = activeMission?.issuerFaction ?? issuerSys.faction;
+            const bonusRate = getFactionStanding(
+              issuerFaction,
+              nextState.factionReputation?.[issuerFaction] ?? 0
+            ).contractBonusRate;
+
+            const bountyRes = advanceBountyContractKill(nextState, missionContractId, bonusRate);
+            nextState = bountyRes.state;
+            if (bountyRes.completedContract) {
+              contractCompleted = true;
+              const repRes = grantFactionReputation(nextState, issuerFaction, 25);
+              nextState = repRes.state;
+              if (repRes.promoted) {
+                standingPromoted = true;
+              }
+              const payoutText =
+                bountyRes.bonusCredits > 0
+                  ? `+${bountyRes.rewardCredits.toFixed(0)} Cr (+${bountyRes.bonusCredits.toFixed(0)} Rank)`
+                  : `+${bountyRes.rewardCredits.toFixed(0)} Cr`;
+              engineRef.current?.setAlert(
+                repRes.promoted
+                  ? `CONTRACT COMPLETE · ${payoutText} · ${issuerFaction.toUpperCase()} RANK: ${repRes.newStanding.title.toUpperCase()}`
+                  : `CONTRACT COMPLETE: ${bountyRes.completedContract.title.toUpperCase()} · ${payoutText}`,
+                3.6
+              );
+            }
+          }
+          engineRef.current?.audio.playBountyChime(
+            res.promoted || contractCompleted || standingPromoted
+          );
+          syncEngineTrading(nextState);
+          persistSave(nextState);
+          return nextState;
         });
       },
       onEscapePodEjected: () => {
@@ -297,18 +480,35 @@ export default function App() {
       },
       onHyperspaceComplete: (destination, fuelUsedLY) => {
         setStarMapOpen(false);
-        setSelectedJumpSystemId(null);
+        const targetRouteId = routeDestinationIdRef.current;
+        if (!targetRouteId || targetRouteId === destination.id) {
+          setRouteDestinationId(null);
+          setSelectedMapSystemId(null);
+        } else {
+          setSelectedMapSystemId(targetRouteId);
+        }
         setTradeFeedback(null);
         setTrading((prev) => {
-          const nextState: TradingState = {
+          const baseNext: TradingState = {
             ...prev,
             fuel: Math.max(0, Math.round((prev.fuel - fuelUsedLY) * 10) / 10),
             systemId: destination.id,
             systemName: destination.name,
             economy: destination.economy,
             techLevel: destination.techLevel,
+            discoveredSystemIds: markSystemDiscovered(prev.discoveredSystemIds, destination.id)
+              .nextIds,
             market: createStationMarket(destination, 1),
           };
+          const surveyRes = advanceSurveyContracts(baseNext, destination.id);
+          const nextState = surveyRes.state;
+          if (surveyRes.newlyReadyContracts.length > 0) {
+            engineRef.current?.audio.playBountyChime(false);
+            engineRef.current?.setAlert(
+              `TELEMETRY SURVEY CAPTURED — DOCK TO CLAIM +${surveyRes.newlyReadyContracts[0].rewardCredits.toFixed(0)} Cr`,
+              3.8
+            );
+          }
           syncEngineTrading(nextState);
           persistSave(nextState);
           return nextState;
@@ -441,7 +641,17 @@ export default function App() {
 
   const handleRestartSector = (autoPlay: boolean) => {
     clearSavedGame();
-    const freshTrading = createInitialTradingState(defaultSystem);
+    const baseTrading = createInitialTradingState(defaultSystem);
+    const freshTrading: TradingState = {
+      ...baseTrading,
+      availableContracts: generateBulletinBoard(
+        defaultSystem,
+        galaxySector,
+        1,
+        baseTrading.cargoCapacity
+      ),
+      contractsSystemId: defaultSystem.id,
+    };
     setTrading(freshTrading);
     setTradeFeedback(null);
     setSaleToast(null);
@@ -449,7 +659,8 @@ export default function App() {
     setLastSavedAt(null);
     setHasSavedLog(false);
     setStarMapOpen(false);
-    setSelectedJumpSystemId(null);
+    setSelectedMapSystemId(null);
+    setRouteDestinationId(null);
     setEscapePodSummary(null);
     engineRef.current?.restart(defaultSystem, autoPlay);
     syncEngineTrading(freshTrading);
@@ -475,10 +686,11 @@ export default function App() {
   const handleBuy = (commodityId: string, qty: number) => {
     const res = buyCommodity(trading, commodityId, qty);
     if (res.ok) {
+      const nextState = recordVisitedMarket(res.state, currentSystem);
       engineRef.current?.audio.playTrade();
-      setTrading(res.state);
-      syncEngineTrading(res.state);
-      persistSave(res.state);
+      setTrading(nextState);
+      syncEngineTrading(nextState);
+      persistSave(nextState);
       const itemName = trading.market.find((m) => m.id === commodityId)?.name ?? commodityId;
       setTradeFeedback(`Purchased ${qty}t ${itemName}`);
     } else if (res.error) {
@@ -489,10 +701,11 @@ export default function App() {
   const handleBuyMax = (commodityId: string) => {
     const res = buyMaxCommodity(trading, commodityId);
     if (res.ok) {
+      const nextState = recordVisitedMarket(res.state, currentSystem);
       engineRef.current?.audio.playTrade();
-      setTrading(res.state);
-      syncEngineTrading(res.state);
-      persistSave(res.state);
+      setTrading(nextState);
+      syncEngineTrading(nextState);
+      persistSave(nextState);
       const itemName = trading.market.find((m) => m.id === commodityId)?.name ?? commodityId;
       setTradeFeedback(`Purchased ${res.quantityBought}t ${itemName} (Max)`);
     } else if (res.error) {
@@ -503,10 +716,11 @@ export default function App() {
   const handleSell = (commodityId: string, qty: number) => {
     const res = sellCommodity(trading, commodityId, qty);
     if (res.ok) {
+      const nextState = recordVisitedMarket(res.state, currentSystem);
       engineRef.current?.audio.playTrade();
-      setTrading(res.state);
-      syncEngineTrading(res.state);
-      persistSave(res.state);
+      setTrading(nextState);
+      syncEngineTrading(nextState);
+      persistSave(nextState);
       const itemName = trading.market.find((m) => m.id === commodityId)?.name ?? commodityId;
       setTradeFeedback(`Sold ${qty}t ${itemName} for +${res.revenue.toFixed(1)} Cr`);
       showSaleToast({
@@ -521,7 +735,11 @@ export default function App() {
   };
 
   const handleRefuel = () => {
-    const res = refuelShip(trading);
+    const discountRate = getFactionStanding(
+      currentSystem.faction,
+      trading.factionReputation?.[currentSystem.faction] ?? 0
+    ).discountRate;
+    const res = refuelShip(trading, discountRate);
     if (res.ok) {
       engineRef.current?.audio.playTrade();
       setTrading(res.state);
@@ -532,7 +750,11 @@ export default function App() {
   };
 
   const handleRepairHull = () => {
-    const res = repairHull(trading);
+    const discountRate = getFactionStanding(
+      currentSystem.faction,
+      trading.factionReputation?.[currentSystem.faction] ?? 0
+    ).discountRate;
+    const res = repairHull(trading, discountRate);
     if (res.ok) {
       engineRef.current?.audio.playTrade();
       setTrading(res.state);
@@ -543,64 +765,180 @@ export default function App() {
   };
 
   const handleUpgradeCargo = () => {
-    const res = purchaseCargoExtension(trading);
+    const rebateRate = getFactionStanding(
+      currentSystem.faction,
+      trading.factionReputation?.[currentSystem.faction] ?? 0
+    ).shipyardRebateRate;
+    const res = purchaseCargoExtension(trading, rebateRate);
     if (res.ok) {
       engineRef.current?.audio.playUpgrade();
       setTrading(res.state);
       syncEngineTrading(res.state);
       persistSave(res.state);
-      setTradeFeedback(`Cargo Bay expanded to ${res.state.cargoCapacity}t`);
+      setTradeFeedback(`Cargo Bay expanded to ${res.state.cargoCapacity}t (${res.cost.toFixed(1)} Cr)`);
     } else if (res.error) {
       setTradeFeedback(res.error);
     }
   };
 
   const handleUpgradePulseLaser = () => {
-    const res = purchasePulseLaserMk2(trading);
+    const rebateRate = getFactionStanding(
+      currentSystem.faction,
+      trading.factionReputation?.[currentSystem.faction] ?? 0
+    ).shipyardRebateRate;
+    const res = purchasePulseLaserMk2(trading, rebateRate);
     if (res.ok) {
       engineRef.current?.audio.playUpgrade();
       setTrading(res.state);
       syncEngineTrading(res.state);
       persistSave(res.state);
-      setTradeFeedback('Pulse Laser Mk II installed');
+      setTradeFeedback(`Pulse Laser Mk II installed (${res.cost.toFixed(1)} Cr)`);
     } else if (res.error) {
       setTradeFeedback(res.error);
     }
   };
 
   const handleUpgradeShieldBooster = () => {
-    const res = purchaseShieldBooster(trading);
+    const rebateRate = getFactionStanding(
+      currentSystem.faction,
+      trading.factionReputation?.[currentSystem.faction] ?? 0
+    ).shipyardRebateRate;
+    const res = purchaseShieldBooster(trading, rebateRate);
     if (res.ok) {
       engineRef.current?.audio.playUpgrade();
       setTrading(res.state);
       syncEngineTrading(res.state);
       persistSave(res.state);
-      setTradeFeedback('Shield Booster installed (+50% capacity)');
+      setTradeFeedback(`Shield Booster installed (+50% capacity · ${res.cost.toFixed(1)} Cr)`);
     } else if (res.error) {
       setTradeFeedback(res.error);
     }
   };
 
   const handleUpgradeFuelScoop = () => {
-    const res = purchaseFuelScoop(trading);
+    const rebateRate = getFactionStanding(
+      currentSystem.faction,
+      trading.factionReputation?.[currentSystem.faction] ?? 0
+    ).shipyardRebateRate;
+    const res = purchaseFuelScoop(trading, rebateRate);
     if (res.ok) {
       engineRef.current?.audio.playUpgrade();
       setTrading(res.state);
       syncEngineTrading(res.state);
       persistSave(res.state);
-      setTradeFeedback('Solar Fuel Scoop installed');
+      setTradeFeedback(`Solar Fuel Scoop installed (${res.cost.toFixed(1)} Cr)`);
     } else if (res.error) {
       setTradeFeedback(res.error);
     }
   };
 
+  const handlePurchaseShip = (targetShipId: ShipClassId) => {
+    const rebateRate = getFactionStanding(
+      currentSystem.faction,
+      trading.factionReputation?.[currentSystem.faction] ?? 0
+    ).shipyardRebateRate;
+    const res = purchaseShipClass(trading, targetShipId, currentSystem, rebateRate);
+    if (res.ok) {
+      engineRef.current?.audio.playUpgrade();
+      setTrading(res.state);
+      syncEngineTrading(res.state);
+      persistSave(res.state);
+      setTradeFeedback(
+        `Commissioned ${res.shipName} (Trade-in -${res.tradeInCredit.toFixed(1)} Cr${
+          res.rebateSaved > 0 ? ` · Standing Rebate -${res.rebateSaved.toFixed(1)} Cr` : ''
+        } · ${res.netCost.toFixed(1)} Cr net)`
+      );
+    } else if (res.error) {
+      setTradeFeedback(res.error);
+    }
+  };
+
+  const handleAcceptContract = (contractId: string) => {
+    const res = acceptContract(trading, contractId);
+    if (res.ok && res.contract) {
+      engineRef.current?.audio.playTrade();
+      setTrading(res.state);
+      syncEngineTrading(res.state);
+      persistSave(res.state);
+      setTradeFeedback(`Accepted contract: ${res.contract.title}`);
+    } else if (res.error) {
+      setTradeFeedback(res.error);
+    }
+  };
+
+  const handleClaimContract = (contractId: string) => {
+    const targetContract = getActiveContracts(trading).find((c) => c.id === contractId);
+    const issuerSys =
+      (targetContract
+        ? galaxySector.find((s) => s.id === targetContract.issuerSystemId)
+        : null) ?? currentSystem;
+    const issuerFaction = targetContract?.issuerFaction ?? issuerSys.faction;
+    const payoutBonusRate = getFactionStanding(
+      issuerFaction,
+      trading.factionReputation?.[issuerFaction] ?? 0
+    ).contractBonusRate;
+
+    const res = claimContractReward(trading, contractId, payoutBonusRate);
+    if (res.ok && res.contract) {
+      let nextState = res.state;
+      const issuerRep = grantFactionReputation(nextState, issuerFaction, 25);
+      nextState = issuerRep.state;
+
+      let promotedBanner: string | null = issuerRep.promoted
+        ? `${issuerFaction} Standing: ${issuerRep.newStanding.title}`
+        : null;
+
+      if (res.contract.targetSystemId !== res.contract.issuerSystemId) {
+        const targetSys = galaxySector.find((s) => s.id === res.contract!.targetSystemId);
+        if (targetSys && targetSys.faction !== issuerFaction) {
+          const targetRep = grantFactionReputation(nextState, targetSys.faction, 10);
+          nextState = targetRep.state;
+          if (!promotedBanner && targetRep.promoted) {
+            promotedBanner = `${targetSys.faction} Standing: ${targetRep.newStanding.title}`;
+          }
+        }
+      }
+
+      engineRef.current?.audio.playBountyChime(true);
+      setTrading(nextState);
+      syncEngineTrading(nextState);
+      persistSave(nextState);
+      const bonusNote =
+        res.bonusCredits > 0 ? ` (incl. +${res.bonusCredits.toFixed(1)} Cr standing bonus)` : '';
+      setTradeFeedback(
+        promotedBanner
+          ? `Contract completed: +${res.rewardCredits.toFixed(1)} Cr${bonusNote} · Promoted (${promotedBanner})`
+          : `Contract completed: +${res.rewardCredits.toFixed(1)} Cr${bonusNote} (${res.contract.title})`
+      );
+    } else if (res.error) {
+      setTradeFeedback(res.error);
+    }
+  };
+
+  const handleAbandonContract = (contractId: string) => {
+    const res = abandonContract(trading, contractId);
+    if (res.ok) {
+      engineRef.current?.audio.playUiBlip('tab');
+      setTrading(res.state);
+      syncEngineTrading(res.state);
+      persistSave(res.state);
+      setTradeFeedback('Contract abandoned');
+    }
+  };
+
   const handleDistressJump = (rescueSystem: StarSystem) => {
     const res = applyEmergencyDistressJump(trading, rescueSystem);
+    const nextState: TradingState = {
+      ...res.state,
+      discoveredSystemIds: markSystemDiscovered(res.state.discoveredSystemIds, rescueSystem.id)
+        .nextIds,
+    };
     setStarMapOpen(false);
-    setSelectedJumpSystemId(null);
-    setTrading(res.state);
-    syncEngineTrading(res.state);
-    persistSave(res.state);
+    setSelectedMapSystemId(null);
+    setRouteDestinationId(null);
+    setTrading(nextState);
+    syncEngineTrading(nextState);
+    persistSave(nextState);
     engineRef.current?.triggerDistressJump(rescueSystem);
   };
 
@@ -661,6 +999,15 @@ export default function App() {
             setStarMapOpen((prev) => !prev);
           }}
           onTriggerJump={() => engineRef.current?.triggerHyperspaceJump()}
+          routeSummary={
+            activeRoutePlan?.reachable && activeRoutePlan.totalJumps > 1 && routeDestSystem
+              ? {
+                  destinationName: routeDestSystem.name,
+                  remainingHops: activeRoutePlan.totalJumps,
+                  needsRefuelNext: Boolean(activeRoutePlan.legs[0]?.needsRefuelAtFrom),
+                }
+              : null
+          }
         />
       )}
 
@@ -668,17 +1015,29 @@ export default function App() {
         open={starMapOpen && hud.phase === 'playing' && !hud.isDocked}
         systems={galaxySector}
         currentSystem={currentSystem}
-        selectedSystem={selectedJumpSystem}
+        selectedSystem={selectedMapSystem}
+        routePlan={activeRoutePlan}
         fuel={trading.fuel}
         maxFuel={trading.maxFuel}
         credits={trading.credits}
         cargo={trading.cargo}
         avgCostBasis={trading.avgCostBasis}
+        activeContracts={getActiveContracts(trading)}
+        discoveredSystemIds={trading.discoveredSystemIds ?? ['sys-0']}
+        visitedMarkets={trading.visitedMarkets ?? {}}
+        factionReputation={trading.factionReputation}
+        hasFuelScoop={trading.upgrades.fuelScoop}
         isDocked={hud.isDocked}
         onSelectSystem={(sys) => {
           engineRef.current?.audio.unlock();
           engineRef.current?.audio.playUiBlip('select');
-          setSelectedJumpSystemId(sys.id);
+          setSelectedMapSystemId(sys.id);
+          setRouteDestinationId(sys.id === currentSystem.id ? null : sys.id);
+        }}
+        onClearRoute={() => {
+          engineRef.current?.audio.playUiBlip('tab');
+          setRouteDestinationId(null);
+          setSelectedMapSystemId(null);
         }}
         onInitiateJump={handleInitiateJump}
         onDistressJump={handleDistressJump}
@@ -691,6 +1050,7 @@ export default function App() {
       <TradingModal
         open={hud.phase === 'paused' && hud.isDocked && !escapePodSummary}
         trading={trading}
+        currentSystem={currentSystem}
         tradeFeedback={tradeFeedback}
         saleToast={saleToast}
         lastSavedAt={lastSavedAt}
@@ -704,6 +1064,10 @@ export default function App() {
         onUpgradePulseLaser={handleUpgradePulseLaser}
         onUpgradeShieldBooster={handleUpgradeShieldBooster}
         onUpgradeFuelScoop={handleUpgradeFuelScoop}
+        onPurchaseShip={handlePurchaseShip}
+        onAcceptContract={handleAcceptContract}
+        onClaimContract={handleClaimContract}
+        onAbandonContract={handleAbandonContract}
         onSaveGame={handleManualSave}
         onResetGame={() => handleRestartSector(true)}
         onUndock={handleUndock}

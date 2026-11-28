@@ -1,20 +1,22 @@
+import { sanitizeFactionReputation } from './factions';
 import {
-  CARGO_UPGRADE_INCREMENT,
   CARGO_UPGRADE_MAX_TIER,
-  INITIAL_CARGO_CAPACITY,
-  MAX_FUEL_LY,
   createDefaultUpgrades,
   createStationMarket,
-  getMaxHullForUpgrades,
 } from './trading';
+import { DEFAULT_SHIP_ID, computeShipCapacities, isShipClassId } from './ships';
 import { isHudThemeId } from './themes';
 import type {
   CameraMode,
   CargoManifest,
+  Contract,
+  FactionName,
   HudThemeId,
+  ShipClassId,
   ShipUpgrades,
   StarSystem,
   TradingState,
+  VisitedMarketRecord,
 } from './types';
 
 export const SAVE_STORAGE_KEY = 'coriolis_frontier_save_v1';
@@ -52,9 +54,17 @@ export interface SaveGameData {
   hull: number;
   maxHull: number;
   pirateKills?: number;
+  shipId?: ShipClassId;
   upgrades: ShipUpgrades;
   systemId: string;
   systemCoords: { x: number; y: number };
+  activeContracts?: Contract[];
+  availableContracts?: Contract[];
+  contractsSystemId?: string;
+  completedContractsCount?: number;
+  discoveredSystemIds?: string[];
+  visitedMarkets?: Record<string, VisitedMarketRecord>;
+  factionReputation?: Partial<Record<FactionName, number>>;
 }
 
 export interface StorageLike {
@@ -91,9 +101,20 @@ export function serializeSaveState(
     hull: Math.round(trading.hull),
     maxHull: trading.maxHull,
     pirateKills: Math.max(0, Math.floor(trading.pirateKills)),
+    shipId: trading.shipId ?? DEFAULT_SHIP_ID,
     upgrades: { ...trading.upgrades },
     systemId: system.id,
     systemCoords: { x: system.x, y: system.y },
+    activeContracts: trading.activeContracts ? [...trading.activeContracts] : [],
+    availableContracts: trading.availableContracts ? [...trading.availableContracts] : [],
+    contractsSystemId: trading.contractsSystemId ?? system.id,
+    completedContractsCount: Math.max(0, Math.floor(trading.completedContractsCount ?? 0)),
+    discoveredSystemIds:
+      trading.discoveredSystemIds && trading.discoveredSystemIds.length > 0
+        ? Array.from(new Set([...trading.discoveredSystemIds, system.id]))
+        : Array.from(new Set(['sys-0', system.id])),
+    visitedMarkets: trading.visitedMarkets ? { ...trading.visitedMarkets } : {},
+    factionReputation: sanitizeFactionReputation(trading.factionReputation),
   };
 }
 
@@ -147,11 +168,9 @@ export function restoreTradingStateFromSave(
     fuelScoop: Boolean(rawUpgrades.fuelScoop),
   };
 
-  const expectedCap = INITIAL_CARGO_CAPACITY + cargoBayTier * CARGO_UPGRADE_INCREMENT;
-  const cargoCapacity =
-    typeof data.cargoCapacity === 'number' && data.cargoCapacity >= expectedCap
-      ? Math.floor(data.cargoCapacity)
-      : expectedCap;
+  const shipId: ShipClassId = isShipClassId(data.shipId) ? data.shipId : DEFAULT_SHIP_ID;
+  const capacities = computeShipCapacities(shipId, upgrades);
+  const cargoCapacity = capacities.cargoCapacity;
 
   const cargo: CargoManifest = {};
   if (data.cargo && typeof data.cargo === 'object') {
@@ -171,8 +190,8 @@ export function restoreTradingStateFromSave(
     }
   }
 
-  const maxHull = getMaxHullForUpgrades(upgrades);
-  const maxFuel = MAX_FUEL_LY;
+  const maxHull = capacities.maxHull;
+  const maxFuel = capacities.maxFuel;
   const fuel = Math.max(
     0,
     Math.min(maxFuel, typeof data.fuel === 'number' && Number.isFinite(data.fuel) ? data.fuel : maxFuel)
@@ -187,6 +206,73 @@ export function restoreTradingStateFromSave(
       ? Math.max(0, Math.floor(data.pirateKills))
       : 0;
 
+  const sanitizeContracts = (list: unknown): Contract[] => {
+    if (!Array.isArray(list)) return [];
+    return list.filter((c): c is Contract => {
+      if (!c || typeof c !== 'object') return false;
+      const obj = c as Partial<Contract>;
+      return (
+        typeof obj.id === 'string' &&
+        (obj.type === 'haulage' ||
+          obj.type === 'bounty' ||
+          obj.type === 'mining' ||
+          obj.type === 'survey') &&
+        typeof obj.title === 'string' &&
+        typeof obj.targetSystemId === 'string' &&
+        typeof obj.targetSystemName === 'string' &&
+        typeof obj.targetCount === 'number' &&
+        typeof obj.rewardCredits === 'number'
+      );
+    });
+  };
+
+  const activeContracts = sanitizeContracts(data.activeContracts);
+  const availableContracts = sanitizeContracts(data.availableContracts);
+  const contractsSystemId =
+    typeof data.contractsSystemId === 'string' ? data.contractsSystemId : system.id;
+  const completedContractsCount =
+    typeof data.completedContractsCount === 'number' && Number.isFinite(data.completedContractsCount)
+      ? Math.max(0, Math.floor(data.completedContractsCount))
+      : 0;
+  const discoveredRaw = Array.isArray(data.discoveredSystemIds)
+    ? data.discoveredSystemIds.filter((id): id is string => typeof id === 'string')
+    : ['sys-0'];
+  const discoveredSystemIds = Array.from(new Set([...discoveredRaw, system.id]));
+
+  const visitedMarkets: Record<string, VisitedMarketRecord> = {};
+  if (data.visitedMarkets && typeof data.visitedMarkets === 'object') {
+    for (const [sysId, rawRec] of Object.entries(data.visitedMarkets)) {
+      if (!rawRec || typeof rawRec !== 'object') continue;
+      const rec = rawRec as Partial<VisitedMarketRecord>;
+      if (typeof rec.systemName !== 'string' || !rec.prices || typeof rec.prices !== 'object') {
+        continue;
+      }
+      const cleanPrices: Record<string, number> = {};
+      for (const [cId, val] of Object.entries(rec.prices)) {
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+          cleanPrices[cId] = Math.round(val * 10) / 10;
+        }
+      }
+      const cleanStocks: Record<string, number> = {};
+      if (rec.stocks && typeof rec.stocks === 'object') {
+        for (const [cId, val] of Object.entries(rec.stocks)) {
+          if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+            cleanStocks[cId] = Math.floor(val);
+          }
+        }
+      }
+      const resolvedSys = sector.find((s) => s.id === sysId);
+      visitedMarkets[sysId] = {
+        systemId: typeof rec.systemId === 'string' ? rec.systemId : sysId,
+        systemName: rec.systemName,
+        economy: resolvedSys?.economy ?? rec.economy ?? system.economy,
+        recordedAt: typeof rec.recordedAt === 'number' ? rec.recordedAt : Date.now(),
+        prices: cleanPrices,
+        stocks: cleanStocks,
+      };
+    }
+  }
+
   return {
     savedAt: typeof data.savedAt === 'number' ? data.savedAt : Date.now(),
     system,
@@ -200,12 +286,20 @@ export function restoreTradingStateFromSave(
       hull: Math.round(hull),
       maxHull,
       pirateKills,
+      shipId,
       upgrades,
       systemId: system.id,
       systemName: system.name,
       economy: system.economy,
       techLevel: system.techLevel,
       market: createStationMarket(system, 1),
+      activeContracts,
+      availableContracts,
+      contractsSystemId,
+      completedContractsCount,
+      discoveredSystemIds,
+      visitedMarkets,
+      factionReputation: sanitizeFactionReputation(data.factionReputation),
     },
   };
 }

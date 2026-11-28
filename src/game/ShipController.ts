@@ -1,16 +1,16 @@
 import * as THREE from 'three';
 import { computeGimbalAimDirection } from './combat';
 import {
-  BASE_MAX_SPEED_MPS,
+  CRUISE_SPEED_MULTIPLIER,
   computePitchSign,
-  CRUISE_MAX_SPEED_MPS,
   dampScalar,
   stepThrottle,
   THROTTLE_MAX,
   THROTTLE_MIN,
 } from './flightMath';
 import { attachFacetOutlines, createFlatMaterial } from './LowPolyHelpers';
-import type { CameraMode, ShipUpgrades } from './types';
+import { DEFAULT_SHIP_ID, getShipClassSpec } from './ships';
+import type { CameraMode, ShipClassId, ShipClassSpec, ShipUpgrades } from './types';
 
 export interface LaserBolt {
   active: boolean;
@@ -41,16 +41,31 @@ const _up = new THREE.Vector3();
 const _desiredVel = new THREE.Vector3();
 const _aimDir = new THREE.Vector3();
 const _lookPoint = new THREE.Vector3();
+const _chasePos = new THREE.Vector3();
 const _lookMat = new THREE.Matrix4();
 const _rotQuat = new THREE.Quaternion();
 const _axisX = new THREE.Vector3(1, 0, 0);
 const _axisY = new THREE.Vector3(0, 1, 0);
 const _axisZ = new THREE.Vector3(0, 0, 1);
 
-const BOLT_POOL_SIZE = 32;
+const BOLT_POOL_SIZE = 48;
 const BOLT_SPEED = 720;
 const BOLT_LIFETIME = 1.45;
 const FIRE_COOLDOWN = 0.16;
+
+function disposeObjectTree(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
+      obj.geometry?.dispose();
+      const mat = obj.material;
+      if (Array.isArray(mat)) {
+        for (const m of mat) m?.dispose();
+      } else {
+        mat?.dispose();
+      }
+    }
+  });
+}
 
 export class ShipController {
   public readonly shipGroup = new THREE.Group();
@@ -60,7 +75,10 @@ export class ShipController {
   public readonly position = new THREE.Vector3(0, 0, 80);
   public readonly quaternion = new THREE.Quaternion();
   public readonly velocity = new THREE.Vector3();
-  public readonly maxSpeedMps = BASE_MAX_SPEED_MPS;
+
+  public shipId: ShipClassId = DEFAULT_SHIP_ID;
+  public shipSpec: ShipClassSpec = getShipClassSpec(DEFAULT_SHIP_ID);
+  public maxSpeedMps = this.shipSpec.maxSpeedMps;
 
   public throttle = 0.18;
   public cruiseActive = false;
@@ -89,46 +107,30 @@ export class ShipController {
   private muzzleFlashTimer = 0;
   private shieldRegenDelay = 0;
 
-  private readonly shipModel: THREE.Group;
-  private readonly thrusterFlames: THREE.Mesh[] = [];
+  private shipModel: THREE.Group;
+  private cockpitFrameGroup: THREE.Group;
+  private thrusterFlames: THREE.Mesh[] = [];
+  private cockpitPylons: Array<{ mesh: THREE.Mesh; baseZ: number }> = [];
+  private cockpitMuzzleFlashes: THREE.Group[] = [];
+  private externalMuzzles: THREE.Mesh[] = [];
+
   private readonly pylonMat: THREE.MeshStandardMaterial;
-  private readonly cockpitPylonLeft: THREE.Mesh;
-  private readonly cockpitPylonRight: THREE.Mesh;
-  private readonly muzzleFlashLeft: THREE.Group;
-  private readonly muzzleFlashRight: THREE.Group;
-  private readonly externalMuzzleLeft: THREE.Mesh;
-  private readonly externalMuzzleRight: THREE.Mesh;
   private readonly muzzleLight: THREE.PointLight;
   private readonly boltCoreMat: THREE.MeshBasicMaterial;
   private readonly boltGlowMat: THREE.MeshBasicMaterial;
   private readonly flashMat: THREE.MeshBasicMaterial;
+  private readonly extFlashGeo: THREE.OctahedronGeometry;
 
   constructor(scene: THREE.Scene) {
-    const extFlashMat = new THREE.MeshBasicMaterial({
+    this.flashMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
       opacity: 0.92,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
-    this.flashMat = extFlashMat;
-    const extFlashGeo = new THREE.OctahedronGeometry(0.45, 0);
-    this.externalMuzzleLeft = new THREE.Mesh(extFlashGeo, extFlashMat);
-    this.externalMuzzleLeft.position.set(-1.4, -0.25, -4.3);
-    this.externalMuzzleLeft.visible = false;
-    this.externalMuzzleRight = new THREE.Mesh(extFlashGeo, extFlashMat);
-    this.externalMuzzleRight.position.set(1.4, -0.25, -4.3);
-    this.externalMuzzleRight.visible = false;
+    this.extFlashGeo = new THREE.OctahedronGeometry(0.45, 0);
 
-    this.shipModel = this.buildCompositeStarfighter();
-    this.shipModel.add(this.externalMuzzleLeft);
-    this.shipModel.add(this.externalMuzzleRight);
-    this.shipGroup.add(this.shipModel);
-    this.shipGroup.position.copy(this.position);
-    scene.add(this.shipGroup);
-
-    // Cockpit foreground frame + nose weapon pylons (visible in Cockpit Cam)
-    const frameMat = createFlatMaterial(0x1e293b, { roughness: 0.5, metalness: 0.6 });
     this.pylonMat = createFlatMaterial(0x475569, {
       roughness: 0.4,
       metalness: 0.6,
@@ -136,68 +138,19 @@ export class ShipController {
       emissiveIntensity: 1,
     });
 
-    // Subtle outer corner canopy struts (never obstruct center 85% viewport)
-    const leftStrut = new THREE.Mesh(new THREE.BoxGeometry(0.055, 1.35, 0.055), frameMat);
-    leftStrut.position.set(-1.32, 0.2, -1.15);
-    leftStrut.rotation.set(0.28, 0.1, -0.34);
-    attachFacetOutlines(leftStrut, 0x050811, 15, 0.8);
-    this.cockpitRig.add(leftStrut);
-
-    const rightStrut = new THREE.Mesh(new THREE.BoxGeometry(0.055, 1.35, 0.055), frameMat);
-    rightStrut.position.set(1.32, 0.2, -1.15);
-    rightStrut.rotation.set(0.28, -0.1, 0.34);
-    attachFacetOutlines(rightStrut, 0x050811, 15, 0.8);
-    this.cockpitRig.add(rightStrut);
-
-    const topCrossbar = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.045, 0.055), frameMat);
-    topCrossbar.position.set(0, 0.92, -1.0);
-    attachFacetOutlines(topCrossbar, 0x050811, 15, 0.8);
-    this.cockpitRig.add(topCrossbar);
-
-    // Lower-corner nose laser barrels that kick back and illuminate on firing
-    const barrelGeo = new THREE.CylinderGeometry(0.045, 0.07, 1.3, 6);
-    barrelGeo.rotateX(Math.PI / 2);
-
-    this.cockpitPylonLeft = new THREE.Mesh(barrelGeo, this.pylonMat);
-    this.cockpitPylonLeft.position.set(-0.92, -0.58, -1.55);
-    this.cockpitPylonLeft.rotation.y = -0.05;
-    attachFacetOutlines(this.cockpitPylonLeft, 0x050811, 15, 0.85);
-    this.cockpitRig.add(this.cockpitPylonLeft);
-
-    this.cockpitPylonRight = new THREE.Mesh(barrelGeo, this.pylonMat);
-    this.cockpitPylonRight.position.set(0.92, -0.58, -1.55);
-    this.cockpitPylonRight.rotation.y = 0.05;
-    attachFacetOutlines(this.cockpitPylonRight, 0x050811, 15, 0.85);
-    this.cockpitRig.add(this.cockpitPylonRight);
-
-    const buildMuzzleStar = (): THREE.Group => {
-      const g = new THREE.Group();
-      const core = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.15, 0),
-        new THREE.MeshBasicMaterial({ color: 0xffffff })
-      );
-      const flareGeo = new THREE.OctahedronGeometry(0.36, 0);
-      const flareH = new THREE.Mesh(flareGeo, this.flashMat);
-      flareH.scale.set(1.45, 0.22, 0.22);
-      const flareV = new THREE.Mesh(flareGeo, this.flashMat);
-      flareV.scale.set(0.22, 1.35, 0.22);
-      g.add(core, flareH, flareV);
-      return g;
-    };
-
-    this.muzzleFlashLeft = buildMuzzleStar();
-    this.muzzleFlashLeft.position.set(-0.88, -0.57, -2.25);
-    this.muzzleFlashLeft.visible = false;
-    this.cockpitRig.add(this.muzzleFlashLeft);
-
-    this.muzzleFlashRight = buildMuzzleStar();
-    this.muzzleFlashRight.position.set(0.88, -0.57, -2.25);
-    this.muzzleFlashRight.visible = false;
-    this.cockpitRig.add(this.muzzleFlashRight);
-
     this.muzzleLight = new THREE.PointLight(0x38bdf8, 0, 18);
     this.muzzleLight.position.set(0, -0.35, -2.15);
     this.cockpitRig.add(this.muzzleLight);
+
+    this.shipModel = new THREE.Group();
+    this.cockpitFrameGroup = new THREE.Group();
+    this.shipGroup.add(this.shipModel);
+    this.cockpitRig.add(this.cockpitFrameGroup);
+
+    this.rebuildVisualsForShip(DEFAULT_SHIP_ID);
+
+    this.shipGroup.position.copy(this.position);
+    scene.add(this.shipGroup);
 
     // Pre-allocate dual glowing emissive laser bolt pool (white-hot core + additive glow sheath)
     const coreGeo = new THREE.BoxGeometry(0.18, 0.18, 9.0);
@@ -229,19 +182,97 @@ export class ShipController {
     }
   }
 
-  private buildCompositeStarfighter(): THREE.Group {
+  public setShipClass(shipId: ShipClassId): void {
+    const resolved = getShipClassSpec(shipId);
+    if (this.shipId === resolved.id && this.shipModel.children.length > 0) {
+      return;
+    }
+    this.shipId = resolved.id;
+    this.shipSpec = resolved;
+    this.maxSpeedMps = resolved.maxSpeedMps;
+    this.rebuildVisualsForShip(resolved.id);
+  }
+
+  private rebuildVisualsForShip(shipId: ShipClassId): void {
+    // Cleanly dispose old exterior hull & cockpit frame
+    this.shipGroup.remove(this.shipModel);
+    disposeObjectTree(this.shipModel);
+    this.cockpitRig.remove(this.cockpitFrameGroup);
+    // Avoid disposing shared pylonMat / flashMat / extFlashGeo by detaching or selectively building
+    this.cockpitFrameGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
+        if (obj.geometry !== this.extFlashGeo) {
+          obj.geometry?.dispose();
+        }
+        const mat = obj.material;
+        if (
+          mat &&
+          mat !== this.pylonMat &&
+          mat !== this.flashMat &&
+          !Array.isArray(mat)
+        ) {
+          mat.dispose();
+        }
+      }
+    });
+
+    this.thrusterFlames = [];
+    this.externalMuzzles = [];
+    this.cockpitPylons = [];
+    this.cockpitMuzzleFlashes = [];
+
+    this.shipModel = this.buildHullForClass(shipId);
+    this.shipGroup.add(this.shipModel);
+
+    this.cockpitFrameGroup = this.buildCockpitRigForClass(shipId);
+    this.cockpitRig.add(this.cockpitFrameGroup);
+  }
+
+  private addExternalMuzzles(group: THREE.Group, offsets: number[], y = -0.25, z = -4.3): void {
+    for (const x of offsets) {
+      const m = new THREE.Mesh(this.extFlashGeo, this.flashMat);
+      m.position.set(x, y, z);
+      m.visible = false;
+      this.externalMuzzles.push(m);
+      group.add(m);
+    }
+  }
+
+  private buildMuzzleStar(): THREE.Group {
+    const g = new THREE.Group();
+    const core = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.15, 0),
+      new THREE.MeshBasicMaterial({ color: 0xffffff })
+    );
+    const flareGeo = new THREE.OctahedronGeometry(0.36, 0);
+    const flareH = new THREE.Mesh(flareGeo, this.flashMat);
+    flareH.scale.set(1.45, 0.22, 0.22);
+    const flareV = new THREE.Mesh(flareGeo, this.flashMat);
+    flareV.scale.set(0.22, 1.35, 0.22);
+    g.add(core, flareH, flareV);
+    return g;
+  }
+
+  private buildHullForClass(shipId: ShipClassId): THREE.Group {
+    if (shipId === 'cobra_mk3') return this.buildCobraMk3Hull();
+    if (shipId === 'asp_explorer') return this.buildAspExplorerHull();
+    if (shipId === 'python_corvette') return this.buildPythonCorvetteHull();
+    return this.buildKestrelCourierHull();
+  }
+
+  private buildKestrelCourierHull(): THREE.Group {
     const group = new THREE.Group();
 
-    const fuselageMat = createFlatMaterial(0xcbd5e1, { roughness: 0.45, metalness: 0.45 });
-    const wingMat = createFlatMaterial(0x475569, { roughness: 0.65, metalness: 0.35 });
-    const trimMat = createFlatMaterial(0xf59e0b, { roughness: 0.4, metalness: 0.3 });
+    const fuselageMat = createFlatMaterial(0xcbd5e1, { roughness: 0.42, metalness: 0.5 });
+    const wingMat = createFlatMaterial(0x475569, { roughness: 0.72, metalness: 0.3 });
+    const trimMat = createFlatMaterial(0xf59e0b, { roughness: 0.38, metalness: 0.35 });
     const canopyMat = createFlatMaterial(0x0ea5e9, {
       roughness: 0.15,
       metalness: 0.85,
       emissive: 0x0369a1,
       emissiveIntensity: 0.35,
     });
-    const nozzleMat = createFlatMaterial(0x1e293b, { roughness: 0.5, metalness: 0.7 });
+    const nozzleMat = createFlatMaterial(0x1e293b, { roughness: 0.5, metalness: 0.75 });
     const flameMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
 
     // 1. Central Wedge Fuselage
@@ -254,7 +285,7 @@ export class ShipController {
     attachFacetOutlines(hullMesh, 0x050811, 15, 0.85);
     group.add(hullMesh);
 
-    // 2. Swept Delta Wings (Left & Right)
+    // 2. Swept Delta Wings, Wingtips, Cannons, & Thrusters
     [-1, 1].forEach((side) => {
       const wing = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.35, 4.4), wingMat);
       wing.position.set(side * 3.4, -0.1, 2.2);
@@ -264,21 +295,18 @@ export class ShipController {
       attachFacetOutlines(wing, 0x050811, 15, 0.85);
       group.add(wing);
 
-      // Wingtip stabilizer fins + amber accent stripe
       const fin = new THREE.Mesh(new THREE.BoxGeometry(0.32, 1.6, 2.6), trimMat);
       fin.position.set(side * 5.7, 0.55, 2.8);
       fin.rotation.z = side * -0.18;
       attachFacetOutlines(fin, 0x050811, 15, 0.85);
       group.add(fin);
 
-      // Twin Nose Laser Cannons
       const cannon = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 3.2, 6), nozzleMat);
       cannon.rotation.x = Math.PI / 2;
       cannon.position.set(side * 1.4, -0.25, -2.5);
       attachFacetOutlines(cannon, 0x050811, 15, 0.8);
       group.add(cannon);
 
-      // Rear Thruster Nozzle + Dynamic Plasma Plume
       const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.72, 1.6, 6), nozzleMat);
       nozzle.rotation.x = Math.PI / 2;
       nozzle.position.set(side * 1.1, 0, 5.2);
@@ -299,7 +327,410 @@ export class ShipController {
     attachFacetOutlines(canopy, 0x050811, 15, 0.85);
     group.add(canopy);
 
+    this.addExternalMuzzles(group, [-1.4, 1.4], -0.25, -4.3);
     return group;
+  }
+
+  private buildCobraMk3Hull(): THREE.Group {
+    const group = new THREE.Group();
+
+    const upperHullMat = createFlatMaterial(0x94a3b8, { roughness: 0.42, metalness: 0.55 });
+    const armorPlateMat = createFlatMaterial(0x334155, { roughness: 0.72, metalness: 0.28 });
+    const stripeMat = createFlatMaterial(0x38bdf8, { roughness: 0.35, metalness: 0.4 });
+    const canopyMat = createFlatMaterial(0x0284c7, {
+      roughness: 0.14,
+      metalness: 0.88,
+      emissive: 0x0369a1,
+      emissiveIntensity: 0.42,
+    });
+    const nozzleMat = createFlatMaterial(0x1e293b, { roughness: 0.48, metalness: 0.78 });
+    const flameMat = new THREE.MeshBasicMaterial({ color: 0x67e8f9 });
+
+    // 1. Broad Flying-Wedge Trapezoid Chassis (Extruded)
+    const wedgeShape = new THREE.Shape();
+    wedgeShape.moveTo(0, 6.4); // sharp nose (+Y -> -Z after rotateX)
+    wedgeShape.lineTo(7.4, -3.2);
+    wedgeShape.lineTo(6.2, -5.0);
+    wedgeShape.lineTo(-6.2, -5.0);
+    wedgeShape.lineTo(-7.4, -3.2);
+    wedgeShape.closePath();
+
+    const wedgeGeo = new THREE.ExtrudeGeometry(wedgeShape, {
+      depth: 1.5,
+      bevelEnabled: true,
+      bevelThickness: 0.45,
+      bevelSize: 0.45,
+      bevelSegments: 1,
+    });
+    wedgeGeo.rotateX(-Math.PI / 2);
+    wedgeGeo.translate(0, -0.65, 0);
+    const mainHull = new THREE.Mesh(wedgeGeo, upperHullMat);
+    mainHull.castShadow = true;
+    attachFacetOutlines(mainHull, 0x050811, 14, 0.88);
+    group.add(mainHull);
+
+    // 2. Dorsal Spine & Armored Wing Strakes
+    const spine = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.85, 8.2), armorPlateMat);
+    spine.position.set(0, 0.65, 0.4);
+    attachFacetOutlines(spine, 0x050811, 15, 0.85);
+    group.add(spine);
+
+    [-1, 1].forEach((side) => {
+      const strake = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.45, 5.2), armorPlateMat);
+      strake.position.set(side * 4.4, 0.35, 1.4);
+      strake.rotation.y = side * -0.48;
+      attachFacetOutlines(strake, 0x050811, 15, 0.85);
+      group.add(strake);
+
+      const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.16, 4.8), stripeMat);
+      stripe.position.set(side * 3.1, 0.72, 0.9);
+      stripe.rotation.y = side * -0.35;
+      attachFacetOutlines(stripe, 0x050811, 15, 0.7);
+      group.add(stripe);
+
+      // Wing-root twin pulse cannons
+      const cannon = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.25, 3.6, 6), nozzleMat);
+      cannon.rotation.x = Math.PI / 2;
+      cannon.position.set(side * 2.3, -0.15, -3.4);
+      attachFacetOutlines(cannon, 0x050811, 15, 0.8);
+      group.add(cannon);
+
+      // Wide-set rectangular Cobra exhaust bays + plasma plumes
+      const vent = new THREE.Mesh(new THREE.BoxGeometry(1.75, 0.95, 1.4), nozzleMat);
+      vent.position.set(side * 2.35, 0.05, 5.3);
+      attachFacetOutlines(vent, 0x050811, 15, 0.85);
+      group.add(vent);
+
+      const flame = new THREE.Mesh(new THREE.ConeGeometry(0.62, 3.0, 6), flameMat);
+      flame.rotation.x = Math.PI / 2;
+      flame.position.set(side * 2.35, 0.05, 7.1);
+      this.thrusterFlames.push(flame);
+      group.add(flame);
+    });
+
+    // 3. Broad Panoramic Bridge Canopy
+    const canopy = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 1.6, 3.2, 6), canopyMat);
+    canopy.rotation.x = Math.PI / 2;
+    canopy.scale.set(1.45, 1.0, 0.52);
+    canopy.position.set(0, 0.95, -1.6);
+    attachFacetOutlines(canopy, 0x050811, 15, 0.85);
+    group.add(canopy);
+
+    this.addExternalMuzzles(group, [-2.3, 2.3], -0.15, -5.3);
+    return group;
+  }
+
+  private buildAspExplorerHull(): THREE.Group {
+    const group = new THREE.Group();
+
+    const hullMat = createFlatMaterial(0xdbeafe, { roughness: 0.4, metalness: 0.45 });
+    const frameMat = createFlatMaterial(0x334155, { roughness: 0.68, metalness: 0.35 });
+    const trimMat = createFlatMaterial(0x10b981, { roughness: 0.35, metalness: 0.35 });
+    const canopyMat = createFlatMaterial(0x38bdf8, {
+      roughness: 0.12,
+      metalness: 0.88,
+      emissive: 0x0284c7,
+      emissiveIntensity: 0.48,
+    });
+    const nozzleMat = createFlatMaterial(0x1e293b, { roughness: 0.45, metalness: 0.8 });
+    const flameMat = new THREE.MeshBasicMaterial({ color: 0x34d399 });
+
+    // 1. Hexagonal Explorer Saucer-Wedge Core
+    const coreGeo = new THREE.CylinderGeometry(4.2, 4.8, 1.85, 6);
+    coreGeo.scale(1.18, 1.0, 1.35);
+    const core = new THREE.Mesh(coreGeo, hullMat);
+    core.castShadow = true;
+    attachFacetOutlines(core, 0x050811, 15, 0.88);
+    group.add(core);
+
+    // Dorsal Long-Range Sensor Spine
+    const spine = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.9, 7.6), frameMat);
+    spine.position.set(0, 1.15, 1.2);
+    attachFacetOutlines(spine, 0x050811, 15, 0.85);
+    group.add(spine);
+
+    // 2. Forward Panoramic Bubble Nose Canopy
+    const bubble = new THREE.Mesh(new THREE.IcosahedronGeometry(1.65, 1), canopyMat);
+    bubble.scale.set(1.1, 0.72, 1.35);
+    bubble.position.set(0, 0.25, -4.4);
+    attachFacetOutlines(bubble, 0x050811, 18, 0.8);
+    group.add(bubble);
+
+    // 3. Swept Outrigger Engine Nacelles + Vertical Tail Fins + Chin Cannons
+    [-1, 1].forEach((side) => {
+      const pylon = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.42, 2.5), frameMat);
+      pylon.position.set(side * 4.6, 0, 1.8);
+      pylon.rotation.y = side * -0.25;
+      attachFacetOutlines(pylon, 0x050811, 15, 0.85);
+      group.add(pylon);
+
+      const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 0.95, 5.4, 6), hullMat);
+      pod.rotation.x = Math.PI / 2;
+      pod.position.set(side * 6.3, 0, 2.2);
+      attachFacetOutlines(pod, 0x050811, 15, 0.85);
+      group.add(pod);
+
+      const vFin = new THREE.Mesh(new THREE.BoxGeometry(0.28, 2.5, 2.2), trimMat);
+      vFin.position.set(side * 6.3, 1.25, 3.0);
+      vFin.rotation.z = side * 0.22;
+      attachFacetOutlines(vFin, 0x050811, 15, 0.85);
+      group.add(vFin);
+
+      const cannon = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.22, 3.8, 6), nozzleMat);
+      cannon.rotation.x = Math.PI / 2;
+      cannon.position.set(side * 2.1, -0.55, -3.5);
+      attachFacetOutlines(cannon, 0x050811, 15, 0.8);
+      group.add(cannon);
+
+      const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.8, 1.4, 6), nozzleMat);
+      nozzle.rotation.x = Math.PI / 2;
+      nozzle.position.set(side * 6.3, 0, 5.2);
+      attachFacetOutlines(nozzle, 0x050811, 15, 0.8);
+      group.add(nozzle);
+
+      const flame = new THREE.Mesh(new THREE.ConeGeometry(0.58, 3.2, 6), flameMat);
+      flame.rotation.x = Math.PI / 2;
+      flame.position.set(side * 6.3, 0, 7.0);
+      this.thrusterFlames.push(flame);
+      group.add(flame);
+    });
+
+    this.addExternalMuzzles(group, [-2.1, 2.1], -0.55, -5.5);
+    return group;
+  }
+
+  private buildPythonCorvetteHull(): THREE.Group {
+    const group = new THREE.Group();
+
+    const hullMat = createFlatMaterial(0x475569, { roughness: 0.45, metalness: 0.62 });
+    const darkArmorMat = createFlatMaterial(0x1e293b, { roughness: 0.72, metalness: 0.42 });
+    const goldTrimMat = createFlatMaterial(0xd97706, { roughness: 0.3, metalness: 0.72 });
+    const bridgeMat = createFlatMaterial(0x0ea5e9, {
+      roughness: 0.14,
+      metalness: 0.88,
+      emissive: 0x0284c7,
+      emissiveIntensity: 0.45,
+    });
+    const nozzleMat = createFlatMaterial(0x0f172a, { roughness: 0.45, metalness: 0.82 });
+    const flameMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+
+    // 1. Heavy Capital-Wedge Hull (Extruded)
+    const corvetteShape = new THREE.Shape();
+    corvetteShape.moveTo(0, 9.2);
+    corvetteShape.lineTo(3.2, 3.8);
+    corvetteShape.lineTo(6.4, -2.8);
+    corvetteShape.lineTo(5.6, -7.2);
+    corvetteShape.lineTo(-5.6, -7.2);
+    corvetteShape.lineTo(-6.4, -2.8);
+    corvetteShape.lineTo(-3.2, 3.8);
+    corvetteShape.closePath();
+
+    const hullGeo = new THREE.ExtrudeGeometry(corvetteShape, {
+      depth: 2.1,
+      bevelEnabled: true,
+      bevelThickness: 0.55,
+      bevelSize: 0.45,
+      bevelSegments: 1,
+    });
+    hullGeo.rotateX(-Math.PI / 2);
+    hullGeo.translate(0, -1.0, 0);
+    const mainBody = new THREE.Mesh(hullGeo, hullMat);
+    mainBody.castShadow = true;
+    attachFacetOutlines(mainBody, 0x050811, 14, 0.9);
+    group.add(mainBody);
+
+    // 2. Stepped Dorsal Command Deck + Armored Bridge Canopy
+    const upperDeck = new THREE.Mesh(new THREE.BoxGeometry(4.4, 1.15, 9.6), darkArmorMat);
+    upperDeck.position.set(0, 1.35, 1.4);
+    attachFacetOutlines(upperDeck, 0x050811, 15, 0.88);
+    group.add(upperDeck);
+
+    const bridge = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.72, 2.2), bridgeMat);
+    bridge.position.set(0, 2.05, 1.6);
+    attachFacetOutlines(bridge, 0x050811, 15, 0.85);
+    group.add(bridge);
+
+    // 3. Flank Cargo Sponsons, Gold Trim Plates, Quad Thrusters & Quad Cannons
+    [-1, 1].forEach((side) => {
+      const sponson = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.35, 8.2), darkArmorMat);
+      sponson.position.set(side * 4.5, 0.2, 2.6);
+      attachFacetOutlines(sponson, 0x050811, 15, 0.88);
+      group.add(sponson);
+
+      const trim = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.35, 7.2), goldTrimMat);
+      trim.position.set(side * 2.5, 1.25, -1.2);
+      trim.rotation.y = side * -0.18;
+      attachFacetOutlines(trim, 0x050811, 15, 0.75);
+      group.add(trim);
+
+      // Outer & Inner Heavy Laser Cannons (Quad Array)
+      for (const offsetX of [side * 1.25, side * 2.8]) {
+        const cannon = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.28, 4.2, 6), nozzleMat);
+        cannon.rotation.x = Math.PI / 2;
+        cannon.position.set(offsetX, -0.15, -4.4);
+        attachFacetOutlines(cannon, 0x050811, 15, 0.82);
+        group.add(cannon);
+      }
+
+      // Twin Thrusters per flank (4 total)
+      for (const nozzleX of [side * 1.6, side * 3.8]) {
+        const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.85, 1.7, 6), nozzleMat);
+        nozzle.rotation.x = Math.PI / 2;
+        nozzle.position.set(nozzleX, 0.05, 7.6);
+        attachFacetOutlines(nozzle, 0x050811, 15, 0.82);
+        group.add(nozzle);
+
+        const flame = new THREE.Mesh(new THREE.ConeGeometry(0.58, 3.4, 6), flameMat);
+        flame.rotation.x = Math.PI / 2;
+        flame.position.set(nozzleX, 0.05, 9.6);
+        this.thrusterFlames.push(flame);
+        group.add(flame);
+      }
+    });
+
+    this.addExternalMuzzles(group, [-2.8, -1.25, 1.25, 2.8], -0.15, -6.6);
+    return group;
+  }
+
+  private buildCockpitRigForClass(shipId: ShipClassId): THREE.Group {
+    const rig = new THREE.Group();
+
+    const frameColor =
+      shipId === 'python_corvette'
+        ? 0x0f172a
+        : shipId === 'asp_explorer'
+          ? 0x334155
+          : shipId === 'cobra_mk3'
+            ? 0x1e293b
+            : 0x1e293b;
+
+    const frameMat = createFlatMaterial(frameColor, { roughness: 0.48, metalness: 0.62 });
+    const accentColor =
+      shipId === 'python_corvette'
+        ? 0xd97706
+        : shipId === 'asp_explorer'
+          ? 0x10b981
+          : shipId === 'cobra_mk3'
+            ? 0x38bdf8
+            : 0x475569;
+    const accentMat = createFlatMaterial(accentColor, { roughness: 0.4, metalness: 0.5 });
+
+    // Tailored canopy pillars & crossbars (always keeping center 85% viewport unobstructed)
+    if (shipId === 'cobra_mk3') {
+      // Wide trapezoidal Cobra canopy
+      [-1, 1].forEach((side) => {
+        const strut = new THREE.Mesh(new THREE.BoxGeometry(0.06, 1.45, 0.06), frameMat);
+        strut.position.set(side * 1.46, 0.18, -1.12);
+        strut.rotation.set(0.24, side * -0.14, side * 0.42);
+        attachFacetOutlines(strut, 0x050811, 15, 0.8);
+        rig.add(strut);
+      });
+      const brow = new THREE.Mesh(new THREE.BoxGeometry(2.55, 0.05, 0.06), frameMat);
+      brow.position.set(0, 0.94, -1.0);
+      attachFacetOutlines(brow, 0x050811, 15, 0.8);
+      rig.add(brow);
+
+      const cowlTrim = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.035, 0.08), accentMat);
+      cowlTrim.position.set(0, -0.78, -1.18);
+      rig.add(cowlTrim);
+    } else if (shipId === 'asp_explorer') {
+      // Open panoramic explorer dome struts pushed out to wide peripheral corners
+      [-1, 1].forEach((side) => {
+        const strut = new THREE.Mesh(new THREE.BoxGeometry(0.042, 1.5, 0.045), frameMat);
+        strut.position.set(side * 1.52, 0.16, -1.12);
+        strut.rotation.set(0.2, side * -0.18, side * 0.28);
+        attachFacetOutlines(strut, 0x050811, 15, 0.8);
+        rig.add(strut);
+
+        const lowerRib = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.035, 0.05), accentMat);
+        lowerRib.position.set(side * 1.24, -0.68, -1.18);
+        lowerRib.rotation.z = side * -0.24;
+        rig.add(lowerRib);
+      });
+      const topArch = new THREE.Mesh(new THREE.BoxGeometry(2.65, 0.036, 0.048), frameMat);
+      topArch.position.set(0, 0.98, -0.98);
+      attachFacetOutlines(topArch, 0x050811, 15, 0.8);
+      rig.add(topArch);
+    } else if (shipId === 'python_corvette') {
+      // Heavy armored command bridge framing
+      [-1, 1].forEach((side) => {
+        const heavyStrut = new THREE.Mesh(new THREE.BoxGeometry(0.09, 1.4, 0.085), frameMat);
+        heavyStrut.position.set(side * 1.38, 0.18, -1.12);
+        heavyStrut.rotation.set(0.28, side * -0.1, side * 0.32);
+        attachFacetOutlines(heavyStrut, 0x050811, 15, 0.85);
+        rig.add(heavyStrut);
+
+        const shoulder = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.09, 0.22), accentMat);
+        shoulder.position.set(side * 1.15, -0.74, -1.24);
+        attachFacetOutlines(shoulder, 0x050811, 15, 0.8);
+        rig.add(shoulder);
+      });
+      const heavyBrow = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.075, 0.085), frameMat);
+      heavyBrow.position.set(0, 0.9, -1.02);
+      attachFacetOutlines(heavyBrow, 0x050811, 15, 0.85);
+      rig.add(heavyBrow);
+
+      const bridgeAccent = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.024, 0.09), accentMat);
+      bridgeAccent.position.set(0, 0.87, -1.02);
+      rig.add(bridgeAccent);
+    } else {
+      // Kestrel Courier classic corner struts
+      [-1, 1].forEach((side) => {
+        const strut = new THREE.Mesh(new THREE.BoxGeometry(0.055, 1.35, 0.055), frameMat);
+        strut.position.set(side * 1.32, 0.2, -1.15);
+        strut.rotation.set(0.28, side * -0.1, side * 0.34);
+        attachFacetOutlines(strut, 0x050811, 15, 0.8);
+        rig.add(strut);
+      });
+      const topCrossbar = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.045, 0.055), frameMat);
+      topCrossbar.position.set(0, 0.92, -1.0);
+      attachFacetOutlines(topCrossbar, 0x050811, 15, 0.8);
+      rig.add(topCrossbar);
+    }
+
+    // Weapon Pylons + Cockpit Muzzle Stars matching ship hardpoints
+    const barrelGeo = new THREE.CylinderGeometry(0.045, 0.07, 1.3, 6);
+    barrelGeo.rotateX(Math.PI / 2);
+
+    const pylonPositions =
+      shipId === 'python_corvette'
+        ? [
+            { x: -1.18, y: -0.58, z: -1.52 },
+            { x: -0.82, y: -0.63, z: -1.58 },
+            { x: 0.82, y: -0.63, z: -1.58 },
+            { x: 1.18, y: -0.58, z: -1.52 },
+          ]
+        : shipId === 'cobra_mk3'
+          ? [
+              { x: -1.12, y: -0.58, z: -1.52 },
+              { x: 1.12, y: -0.58, z: -1.52 },
+            ]
+          : shipId === 'asp_explorer'
+            ? [
+                { x: -1.02, y: -0.64, z: -1.52 },
+                { x: 1.02, y: -0.64, z: -1.52 },
+              ]
+            : [
+                { x: -0.92, y: -0.58, z: -1.55 },
+                { x: 0.92, y: -0.58, z: -1.55 },
+              ];
+
+    for (const p of pylonPositions) {
+      const barrel = new THREE.Mesh(barrelGeo, this.pylonMat);
+      barrel.position.set(p.x, p.y, p.z);
+      barrel.rotation.y = p.x < 0 ? -0.05 : 0.05;
+      attachFacetOutlines(barrel, 0x050811, 15, 0.85);
+      rig.add(barrel);
+      this.cockpitPylons.push({ mesh: barrel, baseZ: p.z });
+
+      const flash = this.buildMuzzleStar();
+      flash.position.set(p.x * 0.96, p.y + 0.01, p.z - 0.72);
+      flash.visible = false;
+      rig.add(flash);
+      this.cockpitMuzzleFlashes.push(flash);
+    }
+
+    return rig;
   }
 
   public reset(): void {
@@ -400,8 +831,9 @@ export class ShipController {
 
     const prevMaxShield = this.maxShield;
     this.shieldBooster = upgrades.shieldBooster;
-    this.maxHull = upgrades.shieldBooster ? 150 : 100;
-    this.maxShield = upgrades.shieldBooster ? 150 : 100;
+    const shieldMult = upgrades.shieldBooster ? 1.5 : 1;
+    this.maxHull = Math.round(this.shipSpec.baseHull * shieldMult);
+    this.maxShield = Math.round(this.shipSpec.baseShield * shieldMult);
     if (this.maxShield > prevMaxShield) {
       this.shield = Math.min(this.maxShield, this.shield + (this.maxShield - prevMaxShield));
     } else {
@@ -411,7 +843,8 @@ export class ShipController {
   }
 
   public getLaserDamage(): number {
-    return this.pulseLaserMk2 ? 36 : 20;
+    const base = this.pulseLaserMk2 ? 36 : 20;
+    return Math.round(base * this.shipSpec.laserDamageMultiplier);
   }
 
   public getLaserSpeed(): number {
@@ -437,7 +870,8 @@ export class ShipController {
     if (this.fireCooldownTimer > 0 || this.weaponHeat > 0.94) return false;
 
     this.fireCooldownTimer = this.pulseLaserMk2 ? 0.092 : FIRE_COOLDOWN;
-    this.weaponHeat = Math.min(1, this.weaponHeat + (this.pulseLaserMk2 ? 0.05 : 0.085));
+    const baseHeat = this.pulseLaserMk2 ? 0.05 : 0.085;
+    this.weaponHeat = Math.min(1, this.weaponHeat + baseHeat * this.shipSpec.heatPerShotMultiplier);
     this.recoilZ = 0.14;
     this.muzzleFlashTimer = 0.055;
 
@@ -456,7 +890,7 @@ export class ShipController {
     }
 
     const boltSpeed = this.pulseLaserMk2 ? 920 : BOLT_SPEED;
-    const offsets = [-1.4, 1.4];
+    const offsets = this.shipSpec.cannonOffsets;
     let spawned = 0;
     for (const sideX of offsets) {
       const slot = this.laserPool.find((b) => !b.active);
@@ -537,9 +971,8 @@ export class ShipController {
       this.cruiseBlend = 0;
     }
 
-    // 2. Angular velocity with gentle rotational damping (additive keyboard + virtual joystick mouse)
+    // 2. Angular velocity with hull-specific turn multiplier
     const pitchSign = computePitchSign(this.invertPitch);
-    // W (pitchDown key) -> pitchSign, S (pitchUp key) -> -pitchSign
     const kbPitch =
       (input.pitchDown ? pitchSign : 0) + (input.pitchUp ? -pitchSign : 0);
     const kbYaw = (input.yawLeft ? 1 : 0) - (input.yawRight ? 1 : 0);
@@ -547,10 +980,11 @@ export class ShipController {
     const rollInput = (input.rollLeft ? 1 : 0) - (input.rollRight ? 1 : 0);
     const yawInput = THREE.MathUtils.clamp(kbYaw + input.mouseYaw, -1, 1);
 
+    const turnMult = this.shipSpec.turnRateMultiplier;
     const cruiseTurnDamp = 1 - this.cruiseBlend * 0.35;
-    const maxPitchRate = 1.45 * cruiseTurnDamp;
-    const maxRollRate = 2.25 * cruiseTurnDamp;
-    const maxYawRate = 1.05 * cruiseTurnDamp;
+    const maxPitchRate = 1.45 * turnMult * cruiseTurnDamp;
+    const maxRollRate = 2.25 * turnMult * cruiseTurnDamp;
+    const maxYawRate = 1.05 * turnMult * cruiseTurnDamp;
 
     this.pitchRate = dampScalar(this.pitchRate, pitchInput * maxPitchRate, 7.5, dt);
     this.rollRate = dampScalar(this.rollRate, rollInput * maxRollRate, 7.5, dt);
@@ -572,8 +1006,9 @@ export class ShipController {
 
     // 3. Arcade-Newtonian velocity with Supercruise 16x speed ramp
     this.getForward(_forward);
+    const cruiseMax = this.maxSpeedMps * CRUISE_SPEED_MULTIPLIER;
     const effectiveMaxSpeed =
-      this.maxSpeedMps + this.cruiseBlend * (CRUISE_MAX_SPEED_MPS - this.maxSpeedMps);
+      this.maxSpeedMps + this.cruiseBlend * (cruiseMax - this.maxSpeedMps);
     const targetSpeed = this.throttle * effectiveMaxSpeed;
     _desiredVel.copy(_forward).multiplyScalar(targetSpeed);
 
@@ -611,17 +1046,17 @@ export class ShipController {
     const flashActive = this.muzzleFlashTimer > 0;
     const showCockpitFlash = flashActive && cameraMode === 'cockpit';
     const showChaseFlash = flashActive && cameraMode === 'chase';
-    this.muzzleFlashLeft.visible = showCockpitFlash;
-    this.muzzleFlashRight.visible = showCockpitFlash;
-    this.externalMuzzleLeft.visible = showChaseFlash;
-    this.externalMuzzleRight.visible = showChaseFlash;
 
-    if (showCockpitFlash) {
-      const s = 0.85 + (this.muzzleFlashTimer / 0.055) * 0.45;
-      this.muzzleFlashLeft.scale.setScalar(s);
-      this.muzzleFlashRight.scale.setScalar(s);
-      this.muzzleFlashLeft.rotation.z = Math.random() * Math.PI;
-      this.muzzleFlashRight.rotation.z = Math.random() * Math.PI;
+    for (const flash of this.cockpitMuzzleFlashes) {
+      flash.visible = showCockpitFlash;
+      if (showCockpitFlash) {
+        const s = 0.85 + (this.muzzleFlashTimer / 0.055) * 0.45;
+        flash.scale.setScalar(s);
+        flash.rotation.z = Math.random() * Math.PI;
+      }
+    }
+    for (const extMuzzle of this.externalMuzzles) {
+      extMuzzle.visible = showChaseFlash;
     }
 
     this.muzzleLight.intensity = showCockpitFlash ? 5.6 : 0;
@@ -630,8 +1065,9 @@ export class ShipController {
     );
     this.pylonMat.emissiveIntensity = showCockpitFlash ? 0.95 : 1;
 
-    this.cockpitPylonLeft.position.z = -1.48 + this.recoilZ;
-    this.cockpitPylonRight.position.z = -1.48 + this.recoilZ;
+    for (const pylon of this.cockpitPylons) {
+      pylon.mesh.position.z = pylon.baseZ + this.recoilZ;
+    }
 
     if (this.shieldRegenDelay > 0) {
       this.shieldRegenDelay -= dt;
@@ -679,13 +1115,13 @@ export class ShipController {
       this.cockpitRig.visible = false;
 
       this.getUp(_up);
-      const chasePos = this.position
-        .clone()
-        .addScaledVector(_forward, -22)
-        .addScaledVector(_up, 6.2);
-      camera.position.lerp(chasePos, 1 - Math.exp(-10 * dt));
-      const lookTarget = this.position.clone().addScaledVector(_forward, 45);
-      camera.lookAt(lookTarget);
+      _chasePos
+        .copy(this.position)
+        .addScaledVector(_forward, -this.shipSpec.chaseDistance)
+        .addScaledVector(_up, this.shipSpec.chaseHeight);
+      camera.position.lerp(_chasePos, 1 - Math.exp(-10 * dt));
+      _lookPoint.copy(this.position).addScaledVector(_forward, 45);
+      camera.lookAt(_lookPoint);
     }
 
     // Subtle speed, Cruise Drive, & hyperspace tunnel FOV kick
@@ -708,13 +1144,10 @@ export class ShipController {
     const dist = toTarget.length();
     if (dist > 0.01) {
       toTarget.normalize();
-      const targetMatrix = new THREE.Matrix4().lookAt(
-        this.position,
-        this.position.clone().add(toTarget),
-        new THREE.Vector3(0, 1, 0)
-      );
-      const targetQuat = new THREE.Quaternion().setFromRotationMatrix(targetMatrix);
-      this.quaternion.slerp(targetQuat, 1 - Math.exp(-3.8 * dt)).normalize();
+      _lookPoint.copy(this.position).add(toTarget);
+      _lookMat.lookAt(this.position, _lookPoint, _axisY);
+      _rotQuat.setFromRotationMatrix(_lookMat);
+      this.quaternion.slerp(_rotQuat, 1 - Math.exp(-3.8 * dt)).normalize();
     }
 
     this.getForward(_forward);
@@ -733,7 +1166,6 @@ export class ShipController {
       flame.scale.set(0.85, flameScale, 0.85);
     }
 
-    // Update active laser bolts cleanly even during autopilot
     for (const bolt of this.laserPool) {
       if (!bolt.active) continue;
       bolt.life += dt;
@@ -757,12 +1189,13 @@ export class ShipController {
       this.shipModel.visible = true;
       this.cockpitRig.visible = false;
       this.getUp(_up);
-      const chasePos = this.position
-        .clone()
-        .addScaledVector(_forward, -22)
-        .addScaledVector(_up, 6.2);
-      camera.position.lerp(chasePos, 1 - Math.exp(-10 * dt));
-      camera.lookAt(this.position.clone().addScaledVector(_forward, 45));
+      _chasePos
+        .copy(this.position)
+        .addScaledVector(_forward, -this.shipSpec.chaseDistance)
+        .addScaledVector(_up, this.shipSpec.chaseHeight);
+      camera.position.lerp(_chasePos, 1 - Math.exp(-10 * dt));
+      _lookPoint.copy(this.position).addScaledVector(_forward, 45);
+      camera.lookAt(_lookPoint);
     }
   }
 }

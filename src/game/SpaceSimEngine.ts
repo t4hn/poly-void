@@ -23,10 +23,12 @@ import {
   getSecuritySpawnConfig,
 } from './combat';
 import { canJumpToSystem, MAX_JUMP_RANGE_LY } from './galaxy';
+import { getApproachCommsHail, getStationArchetypeLabel } from './factions';
 import { detectSoftwareGl } from './LowPolyHelpers';
 import { ParticleField } from './ParticleField';
 import { PirateManager } from './PirateManager';
 import { PlanetSystem } from './PlanetSystem';
+import { computeBlackHoleGravityPull } from './phenomena';
 import { RadarHUD } from './RadarHUD';
 import {
   SHIP_COMPUTER_LINES,
@@ -34,19 +36,28 @@ import {
   evaluateShipDamageAlerts,
 } from './ShipComputer';
 import { type FlightInputState, ShipController } from './ShipController';
+import { SpaceOddityManager } from './SpaceOddityManager';
 import { Station } from './Station';
-import { generateSystemLayout, type SystemLayoutPlan } from './systemLayout';
+import {
+  generateRandomHyperspaceArrival,
+  generateSystemLayout,
+  type SystemLayoutPlan,
+} from './systemLayout';
+import { DEFAULT_SHIP_ID, getShipClassSpec } from './ships';
 import { createDefaultUpgrades } from './trading';
 import { getHudTheme } from './themes';
 import type { PilotSettings } from './saveState';
 import type {
   CameraMode,
+  Contract,
+  FactionName,
   GamePhase,
   HudSnapshot,
   NavWaypointSummary,
   RadarBlip,
   SalvageCommodityId,
   ScreenHostileMarker,
+  ShipClassId,
   ShipUpgrades,
   StarSystem,
   TargetInfo,
@@ -67,7 +78,7 @@ export interface SpaceSimCallbacks {
     bountyCredits: number,
     isPirateCargo: boolean
   ) => void;
-  onPirateDestroyed: (pirateName: string, bountyCr: number) => void;
+  onPirateDestroyed: (pirateName: string, bountyCr: number, missionContractId?: string) => void;
   onEscapePodEjected: () => void;
   onPhaseChange: (phase: GamePhase) => void;
   onToggleStarMap: () => void;
@@ -87,6 +98,7 @@ export class SpaceSimEngine {
   private readonly ship: ShipController;
   private readonly asteroids: AsteroidField;
   private readonly pirates: PirateManager;
+  private readonly oddities: SpaceOddityManager;
   private readonly particles: ParticleField;
   private readonly radar = new RadarHUD();
   public readonly audio = new AudioEngine();
@@ -104,6 +116,7 @@ export class SpaceSimEngine {
   private currentSystem: StarSystem;
   private systemLayout: SystemLayoutPlan;
   private selectedJumpSystem: StarSystem | null = null;
+  private shipId: ShipClassId = DEFAULT_SHIP_ID;
   private upgrades: ShipUpgrades = createDefaultUpgrades();
   private lockedWaypointId = 'station-bay';
 
@@ -112,12 +125,18 @@ export class SpaceSimEngine {
   private hyperspaceFlash = 0;
   private isScoopingFuel = false;
   private sunDistanceMeters = 40000;
+  private gravityPullPct = 0;
+  private gravityWarningCooldown = 0;
   private scoopAudioTimer = 0;
   private lastEmittedScoopTenth = -1;
   private asteroidsCleared = 0;
   private pirateKills = 0;
   private pirateSpawnTimer = 5.0;
   private pirateCooldownTimer = 0;
+  private activeContracts: Contract[] = [];
+  private factionReputation: Partial<Record<FactionName, number>> = {};
+  private spawnedBountyContractIds = new Set<string>();
+  private approachedStationHailedSystemId: string | null = null;
 
   private alertMessage: string | null = null;
   private alertTimer = 0;
@@ -184,7 +203,11 @@ export class SpaceSimEngine {
 
     this.camera = new THREE.PerspectiveCamera(66, width / height, 0.5, 160000);
 
-    this.station = new Station(new THREE.Vector3());
+    this.station = new Station(
+      new THREE.Vector3(),
+      initialSystem.faction,
+      initialSystem.stationArchetype
+    );
     this.scene.add(this.station.group);
 
     this.planetSystem = new PlanetSystem(this.systemLayout);
@@ -203,6 +226,9 @@ export class SpaceSimEngine {
     this.pirates = new PirateManager();
     this.scene.add(this.pirates.group);
 
+    this.oddities = new SpaceOddityManager(this.systemLayout.anomaly);
+    this.scene.add(this.oddities.group);
+
     this.particles = new ParticleField(this.scene, this.isSoftwareGl);
     this.applySystemLayout(initialSystem, true);
 
@@ -219,36 +245,54 @@ export class SpaceSimEngine {
     this.scheduleNextTick();
   }
 
-  private applySystemLayout(system: StarSystem, resetShipToArrival: boolean): void {
+  private applySystemLayout(
+    system: StarSystem,
+    resetShipToArrival: boolean,
+    randomizeArrival = false
+  ): void {
     this.currentSystem = system;
     this.systemLayout = generateSystemLayout(system);
     this.lockedWaypointId = 'station-bay';
 
     const stPos = this.systemLayout.stationPosition;
     const facing = this.systemLayout.stationBayFacing;
+    this.station.configure(system.faction, system.stationArchetype, system.stationName);
     this.station.group.position.set(stPos.x, stPos.y, stPos.z);
     this.station.group.lookAt(stPos.x + facing.x, stPos.y + facing.y, stPos.z + facing.z);
     this.station.group.updateMatrixWorld(true);
-    this.station.name = `${system.name.toUpperCase()} ORBITAL // CORIOLIS HUB`;
 
     this.planetSystem.reset(this.systemLayout);
     this.asteroids.reset(this.systemLayout.asteroidClusters, system.index, system.economy);
+    this.oddities.reset(this.systemLayout.anomaly);
+    if (this.oddities.derelictSalvagePending) {
+      for (const pod of this.oddities.getDerelictSalvagePositions()) {
+        this.asteroids.spawnCanister(pod.pos, pod.commodityId, pod.units, 0);
+      }
+      this.oddities.derelictSalvagePending = false;
+    }
     this.pirates.reset();
     this.pirateCooldownTimer = 0;
     this.pirateSpawnTimer = getSecuritySpawnConfig(system.securityLevel).checkIntervalSec;
+    this.spawnedBountyContractIds.clear();
+    this.gravityPullPct = 0;
+    this.gravityWarningCooldown = 0;
     this.particles.setSunAppearance(
       system.sunColorHex,
       system.sunCoronaHex,
-      system.sunLightHex
+      system.sunLightHex,
+      system.stellarClass
     );
     this.particles.updateSunLightFocus(this.station.group.position);
 
     if (resetShipToArrival) {
-      this.ship.setSpawnPose(
-        this.systemLayout.arrivalPosition,
-        this.systemLayout.arrivalLookTarget,
-        52
-      );
+      this.approachedStationHailedSystemId = null;
+      const arrivalPose = randomizeArrival
+        ? generateRandomHyperspaceArrival(this.systemLayout)
+        : {
+            position: this.systemLayout.arrivalPosition,
+            lookTarget: this.systemLayout.arrivalLookTarget,
+          };
+      this.ship.setSpawnPose(arrivalPose.position, arrivalPose.lookTarget, 52);
       this.sunDistanceMeters = this.ship.position.distanceTo(
         this.particles.getSunWorldPosition()
       );
@@ -280,9 +324,12 @@ export class SpaceSimEngine {
     fuel: number;
     maxFuel: number;
     hull: number;
+    shipId?: ShipClassId;
     pirateKills?: number;
     upgrades: ShipUpgrades;
     system: StarSystem;
+    activeContracts?: Contract[];
+    factionReputation?: Partial<Record<FactionName, number>>;
   }): void {
     this.credits = meta.credits;
     this.cargoUsed = meta.cargoUsed;
@@ -292,7 +339,15 @@ export class SpaceSimEngine {
     if (typeof meta.pirateKills === 'number') {
       this.pirateKills = meta.pirateKills;
     }
+    if (Array.isArray(meta.activeContracts)) {
+      this.activeContracts = [...meta.activeContracts];
+    }
+    if (meta.factionReputation) {
+      this.factionReputation = { ...meta.factionReputation };
+    }
+    this.shipId = meta.shipId ?? DEFAULT_SHIP_ID;
     this.upgrades = { ...meta.upgrades };
+    this.ship.setShipClass(this.shipId);
     this.ship.applyUpgrades(this.upgrades);
     this.ship.hull = Math.min(this.ship.maxHull, meta.hull);
     if (this.ship.maxHull > 0 && this.ship.hull / this.ship.maxHull > 0.35) {
@@ -300,14 +355,19 @@ export class SpaceSimEngine {
     }
     const systemChanged = this.currentSystem.id !== meta.system.id;
     if (systemChanged) {
-      this.applySystemLayout(meta.system, true);
+      this.applySystemLayout(meta.system, true, meta.system.index !== 0);
     } else {
       this.currentSystem = meta.system;
-      this.station.name = `${meta.system.name.toUpperCase()} ORBITAL // CORIOLIS HUB`;
+      this.station.configure(
+        meta.system.faction,
+        meta.system.stationArchetype,
+        meta.system.stationName
+      );
       this.particles.setSunAppearance(
         meta.system.sunColorHex,
         meta.system.sunCoronaHex,
-        meta.system.sunLightHex
+        meta.system.sunLightHex,
+        meta.system.stellarClass
       );
     }
     this.emitHudSnapshot();
@@ -329,7 +389,7 @@ export class SpaceSimEngine {
     this.audio.playHyperspaceBoom();
     this.computer.speak(SHIP_COMPUTER_LINES.hyperspaceComplete);
     this.selectedJumpSystem = null;
-    this.applySystemLayout(destination, true);
+    this.applySystemLayout(destination, true, true);
     this.setAlert(`DISTRESS TOW ARRIVED IN ${destination.name.toUpperCase()}`, 3.4);
     this.emitHudSnapshot();
   }
@@ -506,7 +566,7 @@ export class SpaceSimEngine {
         name: this.station.name,
         kind: 'bay',
         wpKind: 'station',
-        subtitle: 'Orbital Station',
+        subtitle: `${getStationArchetypeLabel(this.currentSystem.stationArchetype)} · ${this.currentSystem.faction}`,
         pos: bay.position,
       },
     ];
@@ -514,10 +574,12 @@ export class SpaceSimEngine {
       if (p.destroyed) continue;
       list.push({
         id: p.id,
-        name: p.name,
+        name: p.isMissionTarget ? `[TARGET] ${p.name}` : p.name,
         kind: 'pirate',
         wpKind: 'pirate',
-        subtitle: `Hostile Raider · ${p.bountyCr} Cr`,
+        subtitle: p.isMissionTarget
+          ? `Contract Target · ${p.bountyCr} Cr`
+          : `Hostile Raider · ${p.bountyCr} Cr`,
         pos: p.position,
       });
     }
@@ -544,12 +606,41 @@ export class SpaceSimEngine {
     }
     list.push({
       id: 'local-star',
-      name: `${this.currentSystem.name.toUpperCase()} STAR (CORONA)`,
+      name:
+        this.currentSystem.stellarClass === 'black_hole'
+          ? `${this.currentSystem.name.toUpperCase()} SINGULARITY`
+          : this.currentSystem.stellarClass === 'pulsar'
+            ? `${this.currentSystem.name.toUpperCase()} PULSAR`
+            : `${this.currentSystem.name.toUpperCase()} STAR (CORONA)`,
       kind: 'star',
       wpKind: 'star',
-      subtitle: 'Local Sun',
+      subtitle:
+        this.currentSystem.stellarClass === 'black_hole'
+          ? 'Black Hole · Gravity Hazard'
+          : this.currentSystem.stellarClass === 'pulsar'
+            ? 'Spinning Pulsar · Corona Scoop'
+            : 'Local Sun',
       pos: this.systemLayout.sunPosition,
     });
+    if (this.oddities.activePlan) {
+      const oddPos = this.oddities.getWaypointPosition();
+      if (oddPos) {
+        const plan = this.oddities.activePlan;
+        list.push({
+          id: 'system-anomaly',
+          name: plan.name,
+          kind: plan.type,
+          wpKind: plan.type,
+          subtitle:
+            plan.type === 'comet'
+              ? 'Mineable Cryo-Comet'
+              : plan.type === 'nebula'
+                ? 'Ionized Nebula Cloud'
+                : 'Ancient Wreck & Salvage',
+          pos: oddPos,
+        });
+      }
+    }
     for (const c of this.systemLayout.asteroidClusters) {
       list.push({
         id: c.id,
@@ -723,9 +814,13 @@ export class SpaceSimEngine {
     this.hullCriticalAnnounced = false;
     this.wasCruiseActive = false;
     this.selectedJumpSystem = null;
+    this.shipId = DEFAULT_SHIP_ID;
     this.upgrades = createDefaultUpgrades();
+    this.activeContracts = [];
+    this.spawnedBountyContractIds.clear();
     this.isScoopingFuel = false;
     this.pirates.reset();
+    this.ship.setShipClass(DEFAULT_SHIP_ID);
     this.ship.reset();
     this.ship.applyUpgrades(this.upgrades);
     this.applySystemLayout(initialSystem, true);
@@ -790,11 +885,21 @@ export class SpaceSimEngine {
     this.selectedJumpSystem = null;
     this.fuel = Math.max(0, Math.round((this.fuel - check.distance) * 10) / 10);
 
-    // Update new system layout, planets, station, asteroid belts, sun, and arrival pose
-    this.applySystemLayout(dest, true);
+    // Update new system layout, planets, station, asteroid belts, sun, oddities, and randomized arrival pose
+    this.applySystemLayout(dest, true, true);
 
     this.callbacks.onHyperspaceComplete(dest, check.distance);
-    this.setAlert(`ARRIVED IN ${dest.name.toUpperCase()} (${dest.economy.toUpperCase()})`, 3.2);
+    const anomalyHeadline =
+      dest.stellarClass === 'black_hole'
+        ? 'BLACK HOLE SINGULARITY'
+        : dest.stellarClass === 'pulsar'
+          ? 'SPINNING PULSAR'
+          : dest.anomalyName?.toUpperCase();
+    if (anomalyHeadline) {
+      this.setAlert(`ANOMALY DETECTED IN ${dest.name.toUpperCase()} — ${anomalyHeadline}`, 3.8);
+    } else {
+      this.setAlert(`ARRIVED IN ${dest.name.toUpperCase()} (${dest.economy.toUpperCase()})`, 3.2);
+    }
     this.emitHudSnapshot();
   }
 
@@ -1115,6 +1220,7 @@ export class SpaceSimEngine {
       );
       this.camera.lookAt(stPos.x - 40, stPos.y + 8, stPos.z);
       this.asteroids.update(dt);
+      this.oddities.update(dt);
       this.particles.update(
         dt,
         this.camera.position,
@@ -1214,6 +1320,7 @@ export class SpaceSimEngine {
       }
       this.audio.updateThruster(Math.abs(this.ship.throttle), true, this.ship.cruiseBlend);
       this.asteroids.update(dt);
+      this.updateContractBountySpawns();
       this.updateSecurityPirateSpawns(dt);
       const prevActivePirates = this.pirates.getActiveCount();
       this.pirates.update(dt, this.ship.position, this.ship.velocity, () => {
@@ -1270,50 +1377,100 @@ export class SpaceSimEngine {
       }
     }
 
-    // Solar Corona Fuel Scooping & Photosphere Thermal Boundary
+    // Space Oddities update (comet orbit + tail, nebula drift, derelict beacons)
+    this.oddities.update(dt);
+
+    // Solar Corona Fuel Scooping, Photosphere Thermal Boundary & Black Hole Gravity Well
     const sunPos = this.particles.getSunWorldPosition();
     this.sunDistanceMeters = this.ship.position.distanceTo(sunPos);
-    if (this.sunDistanceMeters < this.systemLayout.sunThermalRadius) {
-      const pushOut = this.ship.position.clone().sub(sunPos).normalize();
-      this.ship.position.copy(sunPos).addScaledVector(pushOut, this.systemLayout.sunThermalRadius + 25);
-      this.ship.velocity.reflect(pushOut).multiplyScalar(0.5);
-      this.setAlert('THERMAL PHOTOSPHERE LIMIT — PULL BACK', 1.8);
-    }
 
-    if (
-      this.upgrades.fuelScoop &&
-      this.sunDistanceMeters <= this.systemLayout.sunScoopRadius &&
-      this.fuel < this.maxFuel - 0.01
-    ) {
-      this.isScoopingFuel = true;
-      const prox = Math.max(
-        0.55,
-        Math.min(
-          1.4,
-          (this.systemLayout.sunScoopRadius - this.sunDistanceMeters) / 1400 + 0.55
-        )
-      );
-      this.fuel = Math.min(this.maxFuel, this.fuel + 0.85 * prox * dt);
-      const tenth = Math.floor(this.fuel * 10);
-      if (tenth > this.lastEmittedScoopTenth || this.fuel >= this.maxFuel) {
-        this.lastEmittedScoopTenth = tenth;
-        const rounded = Math.min(this.maxFuel, Math.round(this.fuel * 10) / 10);
-        this.callbacks.onFuelScooped(rounded);
+    if (this.currentSystem.stellarClass === 'black_hole') {
+      const grav = computeBlackHoleGravityPull({
+        shipPos: this.ship.position,
+        singularityPos: sunPos,
+        stellarClass: this.currentSystem.stellarClass,
+        dt,
+      });
+      if (grav.active && !this.autoDockActive) {
+        this.ship.velocity.x += grav.deltaVel.x;
+        this.ship.velocity.y += grav.deltaVel.y;
+        this.ship.velocity.z += grav.deltaVel.z;
+        this.gravityPullPct = grav.pullStrengthPct;
+        this.gravityWarningCooldown = Math.max(0, this.gravityWarningCooldown - dt);
+        if (grav.pullStrengthPct >= 0.16 && this.gravityWarningCooldown <= 0) {
+          this.setAlert('GRAVITY WELL — THRUST TO BREAK FREE', 1.8);
+          this.gravityWarningCooldown = 3.2;
+        }
+        if (grav.insideEventHorizon) {
+          const pushOut = this.ship.position.clone().sub(sunPos).normalize();
+          this.ship.position.copy(sunPos).addScaledVector(pushOut, 1820);
+          this.ship.velocity.reflect(pushOut).multiplyScalar(0.4);
+          if (this.ship.cruiseActive) {
+            this.ship.dropFromCruise(140);
+            this.audio.playCruiseDisengage(true);
+          }
+          this.handleHullImpact(8, this.ship.position);
+          this.setAlert('EVENT HORIZON SHEAR — ESCAPE TRAJECTORY!', 2.2);
+        }
+      } else {
+        this.gravityPullPct = 0;
       }
-      this.scoopAudioTimer -= dt;
-      if (this.scoopAudioTimer <= 0) {
-        this.scoopAudioTimer = 0.35;
-        this.audio.playFuelScoopPulse();
-      }
-    } else {
+
       this.isScoopingFuel = false;
       this.lastEmittedScoopTenth = Math.floor(this.fuel * 10);
       if (
-        !this.upgrades.fuelScoop &&
+        this.upgrades.fuelScoop &&
         this.sunDistanceMeters <= this.systemLayout.sunScoopRadius &&
         !this.alertMessage
       ) {
-        this.setAlert('SOLAR CORONA — INSTALL FUEL SCOOP TO SKIM', 2.0);
+        this.setAlert('NO SOLAR CORONA — BLACK HOLE SINGULARITY', 2.0);
+      }
+    } else {
+      this.gravityPullPct = 0;
+      if (this.sunDistanceMeters < this.systemLayout.sunThermalRadius) {
+        const pushOut = this.ship.position.clone().sub(sunPos).normalize();
+        this.ship.position
+          .copy(sunPos)
+          .addScaledVector(pushOut, this.systemLayout.sunThermalRadius + 25);
+        this.ship.velocity.reflect(pushOut).multiplyScalar(0.5);
+        this.setAlert('THERMAL PHOTOSPHERE LIMIT — PULL BACK', 1.8);
+      }
+
+      if (
+        this.upgrades.fuelScoop &&
+        this.sunDistanceMeters <= this.systemLayout.sunScoopRadius &&
+        this.fuel < this.maxFuel - 0.01
+      ) {
+        this.isScoopingFuel = true;
+        const prox = Math.max(
+          0.55,
+          Math.min(
+            1.4,
+            (this.systemLayout.sunScoopRadius - this.sunDistanceMeters) / 1400 + 0.55
+          )
+        );
+        this.fuel = Math.min(this.maxFuel, this.fuel + 0.85 * prox * dt);
+        const tenth = Math.floor(this.fuel * 10);
+        if (tenth > this.lastEmittedScoopTenth || this.fuel >= this.maxFuel) {
+          this.lastEmittedScoopTenth = tenth;
+          const rounded = Math.min(this.maxFuel, Math.round(this.fuel * 10) / 10);
+          this.callbacks.onFuelScooped(rounded);
+        }
+        this.scoopAudioTimer -= dt;
+        if (this.scoopAudioTimer <= 0) {
+          this.scoopAudioTimer = 0.35;
+          this.audio.playFuelScoopPulse();
+        }
+      } else {
+        this.isScoopingFuel = false;
+        this.lastEmittedScoopTenth = Math.floor(this.fuel * 10);
+        if (
+          !this.upgrades.fuelScoop &&
+          this.sunDistanceMeters <= this.systemLayout.sunScoopRadius &&
+          !this.alertMessage
+        ) {
+          this.setAlert('SOLAR CORONA — INSTALL FUEL SCOOP TO SKIM', 2.0);
+        }
       }
     }
 
@@ -1367,6 +1524,48 @@ export class SpaceSimEngine {
       leadWorld,
       gimbalLocked: gimbal.gimbalActive,
     };
+  }
+
+  private updateContractBountySpawns(): void {
+    if (this.isDocked || this.hyperspaceCountdown !== null || this.autoDockActive) return;
+    const stationDist = this.ship.position.distanceTo(this.station.group.position);
+    if (stationDist < 2600) return;
+
+    for (const contract of this.activeContracts) {
+      if (contract.type !== 'bounty') continue;
+      if (contract.targetSystemId !== this.currentSystem.id) continue;
+      const remaining = Math.max(0, contract.targetCount - contract.progress);
+      if (remaining <= 0) continue;
+      if (this.spawnedBountyContractIds.has(contract.id)) continue;
+
+      this.spawnedBountyContractIds.add(contract.id);
+      this.ship.getForward(_fwd);
+      let firstSpawnedId: string | null = null;
+      for (let i = 0; i < remaining; i++) {
+        const pirate = this.pirates.spawnMissionPirate(this.ship.position, _fwd, {
+          contractId: contract.id,
+          targetName: contract.bountyTargetName ?? 'Outlaw Target',
+          archetypeIndex: contract.bountyArchetypeIndex,
+          wingIndex: i,
+        });
+        if (!firstSpawnedId) firstSpawnedId = pirate.id;
+      }
+      if (firstSpawnedId) {
+        this.lockedWaypointId = firstSpawnedId;
+      }
+      if (this.ship.cruiseActive) {
+        this.ship.dropFromCruise(185);
+        this.wasCruiseActive = false;
+        this.audio.playCruiseDisengage(true);
+      }
+      this.audio.playProximityWarning(true);
+      this.computer.speak(SHIP_COMPUTER_LINES.pirateInterdiction);
+      this.setAlert(
+        `CONTRACT TARGET LOCATED → ${(contract.bountyTargetName ?? 'OUTLAW').toUpperCase()}`,
+        3.4
+      );
+      break;
+    }
   }
 
   private updateSecurityPirateSpawns(dt: number): void {
@@ -1438,7 +1637,11 @@ export class SpaceSimEngine {
               this.lockedWaypointId = nextPirate ? nextPirate.id : 'station-bay';
             }
 
-            this.callbacks.onPirateDestroyed(pirate.name, pirate.bountyCr);
+            this.callbacks.onPirateDestroyed(
+              pirate.name,
+              pirate.bountyCr,
+              pirate.missionContractId
+            );
             this.setAlert(
               `${pirate.name.toUpperCase()} DESTROYED · +${pirate.bountyCr} Cr BOUNTY`,
               2.8
@@ -1452,6 +1655,57 @@ export class SpaceSimEngine {
         }
       }
       if (consumed) continue;
+
+      if (this.oddities.comet && !this.oddities.comet.shattered) {
+        const distComet = bolt.pos.distanceTo(this.oddities.comet.position);
+        if (distComet <= this.oddities.comet.collisionRadius + 6.0) {
+          bolt.active = false;
+          bolt.mesh.visible = false;
+          const cRes = this.oddities.damageComet(this.ship.getLaserDamage());
+          if (cRes.hit) {
+            if (cRes.spawnCanister && cRes.position) {
+              const dropPos = cRes.position
+                .clone()
+                .add(
+                  new THREE.Vector3(
+                    (Math.random() - 0.5) * 44,
+                    (Math.random() - 0.5) * 28,
+                    (Math.random() - 0.5) * 44
+                  )
+                );
+              this.asteroids.spawnCanister(
+                dropPos,
+                cRes.commodityId,
+                cRes.shattered ? 2 : 1,
+                cRes.bountyCredits
+              );
+            }
+            if (cRes.shattered && cRes.position) {
+              this.hitstopTimer = 0.05;
+              this.trauma = Math.min(1, this.trauma + 0.52);
+              this.audio.playExplosion();
+              this.particles.spawnBurst(cRes.position, 32, 95, 0x67e8f9, 2.4);
+              if (this.lockedWaypointId === 'system-anomaly') {
+                this.lockedWaypointId = 'station-bay';
+              }
+              this.setAlert('COMET SHATTERED — RARE CRYO-ORE RELEASED', 3.0);
+            } else {
+              this.audio.playImpact(false);
+              this.particles.spawnBurst(
+                bolt.pos,
+                12,
+                54,
+                cRes.spawnCanister ? 0xa5f3fc : 0x38bdf8,
+                0.92
+              );
+              if (cRes.spawnCanister) {
+                this.setAlert('COMET FRACTURED — CRYO-ORE CANISTER RELEASED', 2.4);
+              }
+            }
+          }
+          continue;
+        }
+      }
 
       for (const ast of this.asteroids.asteroids) {
         if (ast.destroyed) continue;
@@ -1516,11 +1770,23 @@ export class SpaceSimEngine {
       bayOutwardNormal: bay.outwardNormal,
     });
 
+    const stationDist = this.ship.position.distanceTo(this.station.group.position);
+    if (
+      stationDist <= 4500 &&
+      this.approachedStationHailedSystemId !== this.currentSystem.id
+    ) {
+      this.approachedStationHailedSystemId = this.currentSystem.id;
+      const rep = this.factionReputation[this.currentSystem.faction] ?? 0;
+      const hail = getApproachCommsHail(this.currentSystem, rep);
+      this.setAlert(hail.banner, 4.2);
+      this.computer.speak(hail.spoken);
+    }
+
     const prox = evaluateProximityWarning({
       shipSpeedMps: this.ship.velocity.length(),
       nearestAsteroidClearanceM: nearestClearance,
       nearestAsteroidClosingMps: nearestClosing,
-      stationDistanceM: this.ship.position.distanceTo(this.station.group.position),
+      stationDistanceM: stationDist,
       stationCollisionRadiusM: this.station.collisionRadius,
       docking,
     });
@@ -1780,6 +2046,24 @@ export class SpaceSimEngine {
       );
     }
 
+    if (this.oddities.activePlan) {
+      const oddPos = this.oddities.getWaypointPosition();
+      if (oddPos) {
+        _toTarget.copy(oddPos).sub(this.ship.position);
+        blips.push(
+          projectToRadarBlip({
+            id: 'system-anomaly',
+            kind: this.oddities.activePlan.type,
+            worldOffset: _toTarget,
+            shipRight: _right,
+            shipUp: _up,
+            shipForward: _fwd,
+            radarRange: 45000,
+          })
+        );
+      }
+    }
+
     for (let i = 0; i < this.planetSystem.shuttles.length; i++) {
       const sh = this.planetSystem.shuttles[i];
       _toTarget.copy(sh.group.position).sub(this.ship.position);
@@ -2003,6 +2287,13 @@ export class SpaceSimEngine {
       currentSystemName: this.currentSystem.name,
       currentSystemEconomy: this.currentSystem.economy,
       currentSystemSecurity: this.currentSystem.securityLevel,
+      currentSystemFaction: this.currentSystem.faction,
+      currentStationArchetype: this.currentSystem.stationArchetype,
+      currentStationName: this.currentSystem.stationName,
+      currentStellarClass: this.currentSystem.stellarClass,
+      currentAnomalyType: this.currentSystem.anomalyType,
+      currentAnomalyName: this.currentSystem.anomalyName ?? null,
+      gravityPullPct: this.gravityPullPct,
       selectedJumpSystemName: this.selectedJumpSystem?.name ?? null,
       selectedJumpDistanceLY: jumpCheck ? jumpCheck.distance : null,
       canJumpSelected: Boolean(jumpCheck?.ok),
@@ -2012,6 +2303,8 @@ export class SpaceSimEngine {
       hyperspaceFlash: this.hyperspaceFlash,
       isScoopingFuel: this.isScoopingFuel,
       sunDistanceMeters: this.sunDistanceMeters,
+      shipId: this.shipId,
+      shipName: getShipClassSpec(this.shipId).name,
       upgrades: { ...this.upgrades },
       asteroidsCleared: this.asteroidsCleared,
       pirateKills: this.pirateKills,
@@ -2032,6 +2325,7 @@ export class SpaceSimEngine {
       lockedWaypointId: this.lockedWaypointId,
       docking,
       alertMessage: this.alertMessage,
+      activeContracts: [...this.activeContracts],
     });
   }
 

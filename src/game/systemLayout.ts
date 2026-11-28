@@ -1,4 +1,12 @@
-import type { EconomyType, PlanetArchetype, StarSystem, Vec3Like } from './types';
+import { BLACK_HOLE_PULL_RADIUS_M } from './phenomena';
+import type {
+  EconomyType,
+  PlanetArchetype,
+  SpaceAnomalyType,
+  StarSystem,
+  StellarClass,
+  Vec3Like,
+} from './types';
 
 export interface PlanetSpec {
   id: string;
@@ -35,12 +43,23 @@ export interface AsteroidClusterSpec {
   seed: number;
 }
 
+export interface SystemAnomalyPlan {
+  type: SpaceAnomalyType;
+  name: string;
+  position: Vec3Like;
+  radius: number;
+  seed: number;
+  paletteHex: number;
+}
+
 export interface SystemLayoutPlan {
   systemId: string;
+  stellarClass: StellarClass;
   sunPosition: Vec3Like;
   sunRadius: number;
   sunThermalRadius: number;
   sunScoopRadius: number;
+  sunGravityRadius: number;
   arrivalPosition: Vec3Like;
   arrivalLookTarget: Vec3Like;
   stationPosition: Vec3Like;
@@ -48,6 +67,7 @@ export interface SystemLayoutPlan {
   navBeaconPosition: Vec3Like;
   planets: PlanetSpec[];
   asteroidClusters: AsteroidClusterSpec[];
+  anomaly: SystemAnomalyPlan | null;
 }
 
 function seededRand(seed: number): () => number {
@@ -125,9 +145,11 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
   const rand = seededRand(system.index * 7919 + system.techLevel * 131);
 
   const sunPosition: Vec3Like = { x: 0, y: 0, z: 0 };
-  const sunRadius = 1400;
-  const sunThermalRadius = 1750;
-  const sunScoopRadius = 3800;
+  const sunRadius = system.stellarClass === 'pulsar' ? 920 : 1400;
+  const sunThermalRadius = system.stellarClass === 'black_hole' ? 1750 : 1750;
+  const sunScoopRadius = system.stellarClass === 'black_hole' ? 0 : 3800;
+  const sunGravityRadius =
+    system.stellarClass === 'black_hole' ? BLACK_HOLE_PULL_RADIUS_M : 0;
 
   // Always 1 to 3 planets; starter system (Lave) and major hubs get 3 planets
   const planetCount =
@@ -344,12 +366,63 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
     });
   }
 
+  // Place system-unique space anomaly (Comet, Nebula, or Ancient Derelict) along a clear off-lane scenic arc
+  let anomaly: SystemAnomalyPlan | null = null;
+  if (system.anomalyType) {
+    const midX = (arrivalPosition.x + stationPosition.x) * 0.5;
+    const midY = (arrivalPosition.y + stationPosition.y) * 0.5;
+    const midZ = (arrivalPosition.z + stationPosition.z) * 0.5;
+
+    if (system.anomalyType === 'comet') {
+      anomaly = {
+        type: 'comet',
+        name: system.anomalyName ?? `${system.name} Cryo-Comet`,
+        position: {
+          x: midX + rightX * 8200,
+          y: midY + 1350,
+          z: midZ + rightZ * 8200,
+        },
+        radius: 195,
+        seed: system.index * 173 + 29,
+        paletteHex: system.anomalyPaletteHex ?? 0x67e8f9,
+      };
+    } else if (system.anomalyType === 'nebula') {
+      anomaly = {
+        type: 'nebula',
+        name: system.anomalyName ?? `${system.name} Nebula`,
+        position: {
+          x: midX - rightX * 9200,
+          y: midY + 950,
+          z: midZ - rightZ * 9200,
+        },
+        radius: 3400,
+        seed: system.index * 211 + 43,
+        paletteHex: system.anomalyPaletteHex ?? 0xf43f5e,
+      };
+    } else if (system.anomalyType === 'derelict') {
+      anomaly = {
+        type: 'derelict',
+        name: system.anomalyName ?? `${system.name} Derelict Ring`,
+        position: {
+          x: midX + rightX * 7600,
+          y: midY - 1100,
+          z: midZ + rightZ * 7600,
+        },
+        radius: 540,
+        seed: system.index * 263 + 61,
+        paletteHex: system.anomalyPaletteHex ?? 0xf59e0b,
+      };
+    }
+  }
+
   return {
     systemId: system.id,
+    stellarClass: system.stellarClass,
     sunPosition,
     sunRadius,
     sunThermalRadius,
     sunScoopRadius,
+    sunGravityRadius,
     arrivalPosition,
     arrivalLookTarget: stationPosition,
     stationPosition,
@@ -357,5 +430,102 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
     navBeaconPosition,
     planets,
     asteroidClusters,
+    anomaly,
   };
 }
+
+export const SYSTEM_ARRIVAL_MIN_RADIUS_M = 8500;
+export const SYSTEM_ARRIVAL_MAX_RADIUS_M = 72000;
+export const SYSTEM_ARRIVAL_MAX_VERTICAL_M = 6000;
+
+function dist3(a: Vec3Like, b: Vec3Like): number {
+  return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+}
+
+export function isArrivalPositionSafe(layout: SystemLayoutPlan, pos: Vec3Like): boolean {
+  const starClearance =
+    layout.stellarClass === 'black_hole'
+      ? Math.max(layout.sunGravityRadius + 1700, 8500)
+      : Math.max(layout.sunScoopRadius + 1700, 5500);
+  if (dist3(pos, layout.sunPosition) < starClearance) {
+    return false;
+  }
+
+  // Clear of Coriolis station mass-lock & docking corridor
+  if (dist3(pos, layout.stationPosition) < 4200) {
+    return false;
+  }
+
+  for (const planet of layout.planets) {
+    const planetClearance = Math.max(
+      planet.radius + 3600,
+      planet.hasRings ? planet.ringOuterRadius + 1800 : 0,
+      planet.hasMoon ? planet.moonOrbitRadius + planet.moonRadius + 1800 : 0
+    );
+    if (dist3(pos, planet.position) < planetClearance) {
+      return false;
+    }
+  }
+
+  for (const cluster of layout.asteroidClusters) {
+    if (dist3(pos, cluster.position) < cluster.radius + 3200) {
+      return false;
+    }
+  }
+
+  if (layout.anomaly) {
+    if (dist3(pos, layout.anomaly.position) < layout.anomaly.radius + 2200) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function generateRandomLookTarget(
+  position: Vec3Like,
+  rand: () => number = Math.random
+): Vec3Like {
+  const yaw = rand() * Math.PI * 2;
+  const dy = (rand() * 2 - 1) * 0.78;
+  const horiz = Math.sqrt(Math.max(0.01, 1 - dy * dy));
+  const dx = Math.cos(yaw) * horiz;
+  const dz = Math.sin(yaw) * horiz;
+  const dist = 2400;
+  return {
+    x: position.x + dx * dist,
+    y: position.y + dy * dist,
+    z: position.z + dz * dist,
+  };
+}
+
+export function generateRandomHyperspaceArrival(
+  layout: SystemLayoutPlan,
+  rand: () => number = Math.random
+): { position: Vec3Like; lookTarget: Vec3Like } {
+  const maxAttempts = 48;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const angle = rand() * Math.PI * 2;
+    const radialSpan = SYSTEM_ARRIVAL_MAX_RADIUS_M - SYSTEM_ARRIVAL_MIN_RADIUS_M;
+    const radius = SYSTEM_ARRIVAL_MIN_RADIUS_M + Math.sqrt(rand()) * radialSpan;
+    const y = (rand() * 2 - 1) * SYSTEM_ARRIVAL_MAX_VERTICAL_M;
+    const candidate: Vec3Like = {
+      x: Math.cos(angle) * radius,
+      y,
+      z: Math.sin(angle) * radius,
+    };
+    if (isArrivalPositionSafe(layout, candidate)) {
+      return {
+        position: candidate,
+        lookTarget: generateRandomLookTarget(candidate, rand),
+      };
+    }
+  }
+
+  const fallbackPos: Vec3Like = { ...layout.arrivalPosition };
+  return {
+    position: fallbackPos,
+    lookTarget: generateRandomLookTarget(fallbackPos, rand),
+  };
+}
+

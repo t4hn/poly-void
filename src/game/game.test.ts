@@ -21,12 +21,22 @@ import {
   THROTTLE_MAX,
 } from './flightMath';
 import { computeSystemAsteroidStyle } from './AsteroidField';
-import { generateSystemLayout } from './systemLayout';
+import { AMBIENT_METEOR_POOL_SIZE } from './ParticleField';
+import {
+  SYSTEM_ARRIVAL_MAX_RADIUS_M,
+  SYSTEM_ARRIVAL_MAX_VERTICAL_M,
+  SYSTEM_ARRIVAL_MIN_RADIUS_M,
+  generateRandomHyperspaceArrival,
+  generateSystemLayout,
+  isArrivalPositionSafe,
+} from './systemLayout';
 import {
   generateGalaxySector,
   canJumpToSystem,
+  distanceLY,
   hasReachableNeighbor,
   findDistressRescueSystem,
+  planMultiHopRoute,
   SECTOR_SYSTEM_COUNT,
   MAX_JUMP_RANGE_LY,
 } from './galaxy';
@@ -44,9 +54,11 @@ import {
   purchaseFuelScoop,
   applyEmergencyDistressJump,
   collectSalvageOre,
+  computeTradeMemoryAdvice,
   getCargoUsed,
   getCargoUpgradeCost,
   getSystemTradeHints,
+  recordVisitedMarket,
   INITIAL_CREDITS,
   INITIAL_FUEL_LY,
   CARGO_UPGRADE_INCREMENT,
@@ -83,7 +95,56 @@ import {
   type SpeechSynthLike,
   type SpeechUtteranceLike,
 } from './ShipComputer';
-import { awardPirateBounty, applyEscapePodEjection } from './trading';
+import {
+  MAX_ACTIVE_CONTRACTS,
+  abandonContract,
+  acceptContract,
+  advanceBountyContractKill,
+  advanceMiningContracts,
+  advanceSurveyContracts,
+  claimContractReward,
+  computeEffectiveContractPayout,
+  generateBulletinBoard,
+  getActiveContracts,
+  refreshBulletinBoardForDocking,
+} from './contracts';
+import {
+  BLACK_HOLE_EVENT_HORIZON_M,
+  BLACK_HOLE_PULL_RADIUS_M,
+  assignSystemPhenomena,
+  computeBlackHoleGravityPull,
+  evaluateCometFractureHit,
+  getVisibleSystemPhenomena,
+  markSystemDiscovered,
+} from './phenomena';
+import {
+  SHIP_CLASSES,
+  computeShipCapacities,
+  getShipClassSpec,
+  getShipTradeInQuote,
+  getShipsSoldAtSystem,
+  isShipSoldAtSystem,
+} from './ships';
+import {
+  awardPirateBounty,
+  applyEscapePodEjection,
+  getEffectiveFuelCostPerLy,
+  getEffectiveOutfittingCost,
+  getEffectiveRepairCostPerPoint,
+  grantFactionReputation,
+  purchaseShipClass,
+} from './trading';
+import {
+  CANONICAL_FACTIONS,
+  getApproachCommsHail,
+  getFactionStanding,
+  getStationArchetypeLabel,
+} from './factions';
+import {
+  computeSectorTerritoryLayout,
+  DEFAULT_TERRITORY_BOUNDS,
+} from './territoryMap';
+import type { TradingState } from './types';
 
 test('throttle clamps cleanly between reverse limit and 100%', () => {
   assert.equal(clampThrottle(1.4), THROTTLE_MAX);
@@ -914,6 +975,962 @@ test('getSystemTradeHints surfaces best exports, high demand, and cargo profit/l
   assert.equal(overpricedHints.cargoQuotes[0].verdict, 'loss');
   assert.ok(overpricedHints.cargoQuotes[0].deltaPerUnit < -50);
 });
+
+test('Station Bulletin Board generates haulage, bounty, and mining contracts with full completion & save persistence', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+  let state = refreshBulletinBoardForDocking(createInitialTradingState(lave), lave, sector, 1);
+
+  const board = state.availableContracts ?? [];
+  assert.ok(board.length >= 3);
+  const haul = board.find((c) => c.type === 'haulage')!;
+  const bounty = board.find((c) => c.type === 'bounty')!;
+  const mining = board.find((c) => c.type === 'mining')!;
+  assert.ok(haul && haul.distanceLY <= MAX_JUMP_RANGE_LY);
+  assert.ok(bounty && bounty.bountyTargetName);
+  assert.ok(mining && mining.targetSystemId === lave.id);
+
+  // Accept 3 contracts (up to MAX_ACTIVE_CONTRACTS), 4th fails
+  state = acceptContract(state, haul.id).state;
+  state = acceptContract(state, bounty.id).state;
+  state = acceptContract(state, mining.id).state;
+  assert.equal(getActiveContracts(state).length, MAX_ACTIVE_CONTRACTS);
+
+  const extra = generateBulletinBoard(lave, sector, 2, 20)[0];
+  state = { ...state, availableContracts: [extra] };
+  const overLimit = acceptContract(state, extra.id);
+  assert.equal(overLimit.ok, false);
+
+  // Mining assay progression -> claim at station
+  for (let i = 0; i < mining.targetCount; i++) {
+    state = advanceMiningContracts(state, lave.id, 1).state;
+  }
+  const readyMining = getActiveContracts(state).find((c) => c.id === mining.id)!;
+  assert.equal(readyMining.status, 'ready');
+  const creditsBeforeMining = state.credits;
+  const claimedMining = claimContractReward(state, mining.id);
+  assert.equal(claimedMining.ok, true);
+  state = claimedMining.state;
+  assert.equal(state.credits, Math.round((creditsBeforeMining + mining.rewardCredits) * 10) / 10);
+  assert.equal(state.completedContractsCount, 1);
+
+  // Bounty contract kill progression -> automatic payout on final kill
+  const creditsBeforeBounty = state.credits;
+  for (let k = 0; k < bounty.targetCount; k++) {
+    const bRes = advanceBountyContractKill(state, bounty.id);
+    state = bRes.state;
+    if (k === bounty.targetCount - 1) {
+      assert.ok(bRes.completedContract !== null);
+    }
+  }
+  assert.equal(state.credits, Math.round((creditsBeforeBounty + bounty.rewardCredits) * 10) / 10);
+  assert.equal(state.completedContractsCount, 2);
+
+  // Haulage contract: cannot claim at origin; deliver at destination system
+  const cannotClaimOrigin = claimContractReward(state, haul.id);
+  assert.equal(cannotClaimOrigin.ok, false);
+
+  const destSys = sector.find((s) => s.id === haul.targetSystemId)!;
+  state = {
+    ...state,
+    systemId: destSys.id,
+    systemName: destSys.name,
+    cargo: { [haul.commodityId!]: haul.targetCount + 2 },
+  };
+  const claimedHaul = claimContractReward(state, haul.id);
+  assert.equal(claimedHaul.ok, true);
+  state = claimedHaul.state;
+  assert.equal(state.cargo[haul.commodityId!], 2);
+  assert.equal(state.completedContractsCount, 3);
+
+  // Re-accept one contract & test save/load + abandon
+  const freshBoard = generateBulletinBoard(destSys, sector, 3, 20);
+  state = { ...state, availableContracts: freshBoard };
+  state = acceptContract(state, freshBoard[0].id).state;
+
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+  saveGameToStorage(state, destSys, mockStorage);
+  const loaded = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(loaded.trading.activeContracts?.length, 1);
+  assert.equal(loaded.trading.completedContractsCount, 3);
+
+  const abandoned = abandonContract(loaded.trading, freshBoard[0].id);
+  assert.equal(abandoned.ok, true);
+  assert.equal(getActiveContracts(abandoned.state).length, 0);
+});
+
+test('exotic stellar classes and anomalies match configured sector counts with Lave standard and all 5 oddity types', () => {
+  const sector = generateGalaxySector(1984);
+  assert.equal(sector[0].stellarClass, 'standard');
+  assert.equal(sector[0].anomalyType, null);
+
+  const blackHoles = sector.filter((s) => s.stellarClass === 'black_hole');
+  const pulsars = sector.filter((s) => s.stellarClass === 'pulsar');
+  const comets = sector.filter((s) => s.anomalyType === 'comet');
+  const nebulae = sector.filter((s) => s.anomalyType === 'nebula');
+  const derelicts = sector.filter((s) => s.anomalyType === 'derelict');
+
+  assert.equal(blackHoles.length, 4);
+  assert.equal(pulsars.length, 3);
+  assert.equal(comets.length, 10);
+  assert.equal(nebulae.length, 18);
+  assert.equal(derelicts.length, 10);
+
+  // Reachable neighbors near Lave include Black Hole + Derelict (sys-4) and Pulsar + Comet (sys-6)
+  assert.equal(sector[4].stellarClass, 'black_hole');
+  assert.equal(sector[4].anomalyType, 'derelict');
+  assert.equal(sector[6].stellarClass, 'pulsar');
+  assert.equal(sector[6].anomalyType, 'comet');
+
+  const checkDirect = assignSystemPhenomena(0, 'Rich Agricultural', 1984);
+  assert.equal(checkDirect.stellarClass, 'standard');
+});
+
+test('black hole gravity pull only activates inside pull radius in black_hole systems and flags event horizon', () => {
+  const origin = { x: 0, y: 0, z: 0 };
+
+  const stdPull = computeBlackHoleGravityPull({
+    shipPos: { x: 3000, y: 0, z: 0 },
+    singularityPos: origin,
+    stellarClass: 'standard',
+    dt: 0.016,
+  });
+  assert.equal(stdPull.active, false);
+
+  const farPull = computeBlackHoleGravityPull({
+    shipPos: { x: BLACK_HOLE_PULL_RADIUS_M + 400, y: 0, z: 0 },
+    singularityPos: origin,
+    stellarClass: 'black_hole',
+    dt: 0.016,
+  });
+  assert.equal(farPull.active, false);
+
+  const midPull = computeBlackHoleGravityPull({
+    shipPos: { x: 3800, y: 0, z: 0 },
+    singularityPos: origin,
+    stellarClass: 'black_hole',
+    dt: 0.1,
+  });
+  assert.equal(midPull.active, true);
+  assert.equal(midPull.insideEventHorizon, false);
+  assert.ok(midPull.deltaVel.x < 0, 'Gravity pull must draw ship toward singularity');
+  assert.ok(midPull.pullStrengthPct > 0.08);
+
+  const horizonPull = computeBlackHoleGravityPull({
+    shipPos: { x: BLACK_HOLE_EVENT_HORIZON_M - 50, y: 0, z: 0 },
+    singularityPos: origin,
+    stellarClass: 'black_hole',
+    dt: 0.05,
+  });
+  assert.equal(horizonPull.active, true);
+  assert.equal(horizonPull.insideEventHorizon, true);
+});
+
+test('comet laser fracturing spawns high-value cryo-ore canisters at thresholds and shatters at 0 HP', () => {
+  let hp = 240;
+  let milestone = 0;
+
+  // Grazing shot stays above 70%
+  const r1 = evaluateCometFractureHit({
+    hp,
+    maxHp: 240,
+    damage: 40,
+    milestoneIndex: milestone,
+    systemSeed: 6,
+  });
+  assert.equal(r1.spawnCanister, false);
+  assert.equal(r1.shattered, false);
+  hp = r1.nextHp;
+  milestone = r1.nextMilestoneIndex;
+
+  // Cross 70% threshold
+  const r2 = evaluateCometFractureHit({
+    hp,
+    maxHp: 240,
+    damage: 40,
+    milestoneIndex: milestone,
+    systemSeed: 6,
+  });
+  assert.equal(r2.spawnCanister, true);
+  assert.equal(r2.nextMilestoneIndex, 1);
+  hp = r2.nextHp;
+  milestone = r2.nextMilestoneIndex;
+
+  // Cross 35% threshold
+  const r3 = evaluateCometFractureHit({
+    hp,
+    maxHp: 240,
+    damage: 85,
+    milestoneIndex: milestone,
+    systemSeed: 6,
+  });
+  assert.equal(r3.spawnCanister, true);
+  assert.equal(r3.nextMilestoneIndex, 2);
+  hp = r3.nextHp;
+  milestone = r3.nextMilestoneIndex;
+
+  // Shatter at 0 HP
+  const r4 = evaluateCometFractureHit({
+    hp,
+    maxHp: 240,
+    damage: 100,
+    milestoneIndex: milestone,
+    systemSeed: 6,
+  });
+  assert.equal(r4.shattered, true);
+  assert.equal(r4.spawnCanister, true);
+  assert.equal(r4.nextHp, 0);
+  assert.ok(['platinum', 'luxury_goods', 'palladium'].includes(r4.commodityId));
+});
+
+test('phenomena remain uncharted until visited and discoveredSystemIds persist across save/load', () => {
+  const sector = generateGalaxySector(1984);
+  const riedquat = sector[4]; // Black Hole + Derelict
+  const initial = createInitialTradingState(sector[0]);
+
+  const hidden = getVisibleSystemPhenomena(riedquat, initial.discoveredSystemIds);
+  assert.equal(hidden.isDiscovered, false);
+  assert.equal(hidden.stellarLabel, 'Uncharted');
+  assert.equal(hidden.hasExoticFeature, false);
+
+  const visited = markSystemDiscovered(initial.discoveredSystemIds, riedquat.id);
+  assert.equal(visited.isNewlyDiscovered, true);
+  const revealed = getVisibleSystemPhenomena(riedquat, visited.nextIds);
+  assert.equal(revealed.isDiscovered, true);
+  assert.equal(revealed.hasExoticFeature, true);
+  assert.equal(revealed.stellarLabel, 'Black Hole Singularity');
+  assert.ok(revealed.anomalyLabel && revealed.anomalyLabel.length > 0);
+
+  // Deduplication check
+  const visitedAgain = markSystemDiscovered(visited.nextIds, riedquat.id);
+  assert.equal(visitedAgain.isNewlyDiscovered, false);
+  assert.equal(visitedAgain.nextIds.length, visited.nextIds.length);
+
+  // Save/load round-trip preserves discoveredSystemIds
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+  const updatedState = { ...initial, discoveredSystemIds: visited.nextIds };
+  saveGameToStorage(updatedState, riedquat, mockStorage);
+  const loaded = loadGameFromStorage(sector, mockStorage)!;
+  assert.ok(loaded.trading.discoveredSystemIds?.includes('sys-0'));
+  assert.ok(loaded.trading.discoveredSystemIds?.includes(riedquat.id));
+});
+
+test('ambient meteor streak pool is reduced by 50% to 3 slots', () => {
+  assert.equal(AMBIENT_METEOR_POOL_SIZE, 3);
+});
+
+test('randomized hyperspace arrivals scatter across entire star system, vary facing direction, and stay clear of all hazards', () => {
+  const sector = generateGalaxySector(1984);
+  const laveLayout = generateSystemLayout(sector[0]);
+  const blackHoleLayout = generateSystemLayout(sector[4]); // Black Hole + Derelict
+  const pulsarCometLayout = generateSystemLayout(sector[6]); // Pulsar + Comet
+
+  // Confirm Lave's deterministic starting pose stays unchanged
+  const laveToPlanet = Math.hypot(
+    laveLayout.arrivalPosition.x - laveLayout.planets[0].position.x,
+    laveLayout.arrivalPosition.y - laveLayout.planets[0].position.y,
+    laveLayout.arrivalPosition.z - laveLayout.planets[0].position.z
+  );
+  assert.ok(Math.abs(laveToPlanet - 25000) < 10);
+  assert.deepEqual(laveLayout.arrivalLookTarget, laveLayout.stationPosition);
+
+  // Confirm Black Hole pull interior and inside-planet positions are rejected
+  assert.equal(isArrivalPositionSafe(blackHoleLayout, { x: 4000, y: 0, z: 0 }), false);
+  assert.equal(isArrivalPositionSafe(blackHoleLayout, blackHoleLayout.stationPosition), false);
+  assert.equal(isArrivalPositionSafe(pulsarCometLayout, pulsarCometLayout.planets[0].position), false);
+
+  // Sample randomized hyperspace arrivals across standard, black hole, and pulsar+comet layouts
+  const layouts = [laveLayout, blackHoleLayout, pulsarCometLayout];
+  for (const layout of layouts) {
+    const radialSamples: number[] = [];
+    const yawSamples: number[] = [];
+
+    for (let i = 0; i < 40; i++) {
+      const arrival = generateRandomHyperspaceArrival(layout);
+      assert.equal(
+        isArrivalPositionSafe(layout, arrival.position),
+        true,
+        `Generated unsafe arrival in ${layout.systemId}`
+      );
+
+      const radialDist = Math.hypot(arrival.position.x, arrival.position.z);
+      assert.ok(
+        radialDist >= SYSTEM_ARRIVAL_MIN_RADIUS_M - 1 &&
+          radialDist <= SYSTEM_ARRIVAL_MAX_RADIUS_M + 1,
+        `Expected radial distance inside system envelope, got ${radialDist}`
+      );
+      assert.ok(Math.abs(arrival.position.y) <= SYSTEM_ARRIVAL_MAX_VERTICAL_M + 1);
+      radialSamples.push(radialDist);
+
+      const dx = arrival.lookTarget.x - arrival.position.x;
+      const dy = arrival.lookTarget.y - arrival.position.y;
+      const dz = arrival.lookTarget.z - arrival.position.z;
+      const lookLen = Math.hypot(dx, dy, dz);
+      assert.ok(lookLen > 2000 && lookLen < 2800);
+      yawSamples.push(Math.atan2(dz, dx));
+    }
+
+    const minR = Math.min(...radialSamples);
+    const maxR = Math.max(...radialSamples);
+    assert.ok(maxR - minR > 25000, `Expected wide full-system scatter, span was ${maxR - minR}`);
+
+    const minYaw = Math.min(...yawSamples);
+    const maxYaw = Math.max(...yawSamples);
+    assert.ok(maxYaw - minYaw > Math.PI, 'Expected varied 360-degree arrival headings');
+  }
+});
+
+test('A* multi-hop route planner plots minimal-jump paths beyond 7.0 LY and flags fuel & Black Hole stops', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+
+  // Pick a distant reachable system (> 10 LY away)
+  const distant = sector
+    .filter((s) => distanceLY(lave, s) > 10)
+    .sort((a, b) => distanceLY(lave, b) - distanceLY(lave, a))[0];
+  assert.ok(distant, 'Expected distant star beyond 10 LY');
+
+  const plan = planMultiHopRoute(lave, distant, sector, 7.0, MAX_JUMP_RANGE_LY, ['sys-0'], true);
+  assert.equal(plan.reachable, true);
+  assert.ok(plan.totalJumps >= 2);
+  assert.ok(plan.totalDistanceLY >= distanceLY(lave, distant) - 0.2);
+  assert.equal(plan.nextHopSystem?.id, plan.legs[0].to.id);
+  assert.ok(plan.refuelStopsRequired >= 1);
+
+  for (const leg of plan.legs) {
+    assert.ok(leg.distanceLY <= MAX_JUMP_RANGE_LY, `Leg exceeded 7.0 LY: ${leg.distanceLY}`);
+  }
+
+  // Same system returns reachable=false
+  const selfPlan = planMultiHopRoute(lave, lave, sector, 7.0, MAX_JUMP_RANGE_LY);
+  assert.equal(selfPlan.reachable, false);
+
+  // Route passing through discovered Black Hole (sys-4 Riedquat) on low fuel flags Black Hole & No Scoop
+  const riedquat = sector[4];
+  assert.equal(riedquat.stellarClass, 'black_hole');
+  const nextHopFromBh = sector.find(
+    (s) =>
+      s.id !== riedquat.id &&
+      s.id !== lave.id &&
+      distanceLY(riedquat, s) <= MAX_JUMP_RANGE_LY &&
+      distanceLY(lave, s) > MAX_JUMP_RANGE_LY
+  );
+  if (nextHopFromBh) {
+    // Mini 3-node chain forcing path Lave -> Riedquat (Black Hole) -> nextHopFromBh
+    const chain = [lave, riedquat, nextHopFromBh];
+    const bhRoute = planMultiHopRoute(
+      lave,
+      nextHopFromBh,
+      chain,
+      5.0,
+      MAX_JUMP_RANGE_LY,
+      ['sys-0', riedquat.id],
+      true
+    );
+    assert.equal(bhRoute.reachable, true);
+    assert.equal(bhRoute.totalJumps, 2);
+    assert.equal(bhRoute.hasBlackHoleStop, true);
+    assert.equal(bhRoute.legs[1].fromIsBlackHole, true);
+    assert.equal(bhRoute.legs[1].fromCanSolarScoop, false);
+  }
+});
+
+test('visited market memory records docked station prices, computes arbitrage spreads, and persists across save/load', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0]; // Rich Agricultural
+  const leesti = sector[1]; // Rich Industrial
+
+  let state = createInitialTradingState(lave);
+  assert.ok(state.visitedMarkets?.[lave.id], 'Initial Lave market should be logged');
+
+  // Simulate docking at Leesti with updated market tick
+  const leestiMarket = createStationMarket(leesti, 3);
+  state = recordVisitedMarket(
+    {
+      ...state,
+      systemId: leesti.id,
+      systemName: leesti.name,
+      economy: leesti.economy,
+      techLevel: leesti.techLevel,
+      market: leestiMarket,
+    },
+    leesti,
+    1700000000000
+  );
+
+  // Inspecting Lave now compares against logged Leesti prices (e.g. Machinery/Computers export vs Food import)
+  const adviseLave = computeTradeMemoryAdvice(lave, state.visitedMarkets);
+  assert.equal(adviseLave.localPriceSource, 'logged');
+  assert.equal(adviseLave.visitedStationCount, 2);
+  assert.ok(
+    adviseLave.bestExportFromHere.some(
+      (a) => a.commodityId === 'food' && a.partnerSystemId === leesti.id && a.profitPerTon > 5
+    ),
+    'Should advise exporting Food from Lave to logged Leesti'
+  );
+  assert.ok(
+    adviseLave.bestImportToHere.some(
+      (a) =>
+        (a.commodityId === 'machinery' || a.commodityId === 'computers') &&
+        a.partnerSystemId === leesti.id &&
+        a.profitPerTon > 25
+    ),
+    'Should advise importing Machinery/Computers from logged Leesti to Lave'
+  );
+
+  // Trade hints use logged Leesti prices when passed visitedMarket
+  const leestiHints = getSystemTradeHints(leesti, { food: 4 }, { food: 10 }, state.visitedMarkets![leesti.id]);
+  assert.equal(leestiHints.priceSource, 'logged');
+  const loggedFoodPrice = state.visitedMarkets![leesti.id].prices.food;
+  assert.equal(leestiHints.cargoQuotes[0].estimatedPrice, loggedFoodPrice);
+
+  // Save/load round-trip preserves visitedMarkets
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+  saveGameToStorage(state, leesti, mockStorage);
+  const loaded = loadGameFromStorage(sector, mockStorage)!;
+  assert.ok(loaded.trading.visitedMarkets?.[lave.id]);
+  assert.ok(loaded.trading.visitedMarkets?.[leesti.id]);
+  assert.equal(loaded.trading.visitedMarkets?.[leesti.id].prices.food, loggedFoodPrice);
+});
+
+test('shipyard progression supports 4 distinct ship classes with Tech Level / Economy gating, 75% trade-in, module auto-transfer, and dynamic jump range', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0]; // TL 6, Rich Agricultural
+  const leesti = sector[1]; // TL 10, Rich Industrial
+  const poorAgri = { ...lave, id: 'test-poor-agri', techLevel: 2, economy: 'Poor Agricultural' as const };
+  const richTech = { ...leesti, id: 'test-high-tech', techLevel: 11, economy: 'High-Tech' as const };
+
+  // Roster check
+  assert.equal(SHIP_CLASSES.length, 4);
+  assert.deepEqual(
+    SHIP_CLASSES.map((s) => s.id),
+    ['courier', 'cobra_mk3', 'asp_explorer', 'python_corvette']
+  );
+
+  // Availability gating checks
+  assert.deepEqual(
+    getShipsSoldAtSystem(poorAgri).map((s) => s.id),
+    ['courier']
+  );
+  assert.deepEqual(
+    getShipsSoldAtSystem(lave).map((s) => s.id),
+    ['courier', 'cobra_mk3']
+  );
+  assert.deepEqual(
+    getShipsSoldAtSystem(richTech).map((s) => s.id),
+    ['courier', 'cobra_mk3', 'asp_explorer', 'python_corvette']
+  );
+  assert.equal(isShipSoldAtSystem(getShipClassSpec('python_corvette'), lave).available, false);
+
+  // Initial Courier + upgrades (Cargo Tier 2 = +30t, Shield Booster = +50%, Fuel Scoop, Mk II)
+  let state = { ...createInitialTradingState(lave), credits: 5500 };
+  state = purchaseCargoExtension(state).state;
+  state = purchaseCargoExtension(state).state;
+  state = purchasePulseLaserMk2(state).state;
+  state = purchaseShieldBooster(state).state;
+  state = purchaseFuelScoop(state).state;
+  assert.equal(state.shipId, 'courier');
+  assert.equal(state.cargoCapacity, 50); // 20 + 30
+  assert.equal(state.maxHull, 150); // 100 * 1.5
+
+  // Cannot buy Python Corvette at Lave (TL 6 Rich Agricultural)
+  const blockedPython = purchaseShipClass(state, 'python_corvette', lave);
+  assert.equal(blockedPython.ok, false);
+  assert.ok(blockedPython.error?.includes('Tech Level'));
+
+  // Buy Cobra Mk III at Lave: 650 - 75 (75% of 100) = 575 Cr net, modules auto-transfer
+  const cobraQuote = getShipTradeInQuote('courier', 'cobra_mk3');
+  assert.equal(cobraQuote.tradeInCredit, 75);
+  assert.equal(cobraQuote.netCost, 575);
+
+  const boughtCobra = purchaseShipClass(state, 'cobra_mk3', lave);
+  assert.equal(boughtCobra.ok, true);
+  assert.equal(boughtCobra.tradeInCredit, 75);
+  assert.equal(boughtCobra.netCost, 575);
+  state = boughtCobra.state;
+  assert.equal(state.shipId, 'cobra_mk3');
+  assert.equal(state.cargoCapacity, 65); // 35 + 30 auto-transferred
+  assert.equal(state.maxFuel, 8.5);
+  assert.equal(state.fuel, 8.5);
+  assert.equal(state.maxHull, 210); // 140 * 1.5
+  assert.equal(state.hull, 210);
+  assert.equal(state.upgrades.pulseLaserMk2, true);
+  assert.equal(state.upgrades.shieldBooster, true);
+  assert.equal(state.upgrades.fuelScoop, true);
+
+  // Upgrade to Asp Explorer at High-Tech TL 11: 1450 - 487.5 = 962.5 Cr net, unlocks 11.5 LY jump range
+  const boughtAsp = purchaseShipClass(state, 'asp_explorer', richTech);
+  assert.equal(boughtAsp.ok, true);
+  assert.equal(boughtAsp.tradeInCredit, 487.5);
+  assert.equal(boughtAsp.netCost, 962.5);
+  state = boughtAsp.state;
+  assert.equal(state.shipId, 'asp_explorer');
+  assert.equal(state.maxFuel, 11.5);
+  assert.equal(state.cargoCapacity, 80); // 50 + 30
+  assert.equal(state.maxHull, 255); // 170 * 1.5
+
+  // Asp Explorer 11.5 LY jump range unlocks single-hop jumps > 7.0 LY
+  const midRangeTarget = sector.find((s) => {
+    const d = distanceLY(lave, s);
+    return d > 8.0 && d <= 11.5;
+  });
+  assert.ok(midRangeTarget, 'Expected sector system between 8.0 and 11.5 LY from Lave');
+  assert.equal(canJumpToSystem(lave, midRangeTarget, 7.0, 7.0).ok, false);
+  assert.equal(canJumpToSystem(lave, midRangeTarget, state.fuel, state.maxFuel).ok, true);
+  const aspSingleHop = planMultiHopRoute(lave, midRangeTarget, sector, state.fuel, state.maxFuel);
+  assert.equal(aspSingleHop.reachable, true);
+  assert.equal(aspSingleHop.totalJumps, 1);
+
+  // Commission Python Corvette at High-Tech TL 11
+  const boughtPython = purchaseShipClass(state, 'python_corvette', richTech);
+  assert.equal(boughtPython.ok, true);
+  state = boughtPython.state;
+  assert.equal(state.shipId, 'python_corvette');
+  assert.equal(state.cargoCapacity, 110); // 80 + 30
+  assert.equal(state.maxHull, 360); // 240 * 1.5
+  assert.equal(state.maxFuel, 9.5);
+
+  // Prevent downsizing when hold carries more cargo than target hull fits
+  const heavyCargoState = {
+    ...state,
+    cargo: { food: 90 },
+  };
+  const downsizeBlocked = purchaseShipClass(heavyCargoState, 'courier', richTech);
+  assert.equal(downsizeBlocked.ok, false);
+  assert.ok(downsizeBlocked.error?.includes('cargo'));
+
+  // Save/load round-trip preserves shipId & upgraded capacities; legacy saves without shipId default cleanly to courier
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+  saveGameToStorage(state, richTech, mockStorage);
+  const restoredPython = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(restoredPython.trading.shipId, 'python_corvette');
+  assert.equal(restoredPython.trading.cargoCapacity, 110);
+  assert.equal(restoredPython.trading.maxFuel, 9.5);
+  assert.equal(restoredPython.trading.maxHull, 360);
+
+  // Simulate legacy save missing shipId
+  const rawJson = JSON.parse(mem.get('coriolis_frontier_save_v1')!);
+  delete rawJson.shipId;
+  mem.set('coriolis_frontier_save_v1', JSON.stringify(rawJson));
+  const legacyRestored = loadGameFromStorage(sector, mockStorage)!;
+  const legacyCourierCaps = computeShipCapacities('courier', legacyRestored.trading.upgrades);
+  assert.equal(legacyRestored.trading.shipId, 'courier');
+  assert.equal(legacyRestored.trading.cargoCapacity, legacyCourierCaps.cargoCapacity);
+  assert.equal(legacyRestored.trading.maxFuel, 7.0);
+});
+
+test('canonical 7 factions form regional clusters, distribute The Unaligned independently, and populate all 5 station archetypes', () => {
+  const sector = generateGalaxySector(1984);
+  assert.equal(sector.length, 64);
+
+  const expectedCanonical = [
+    'The Terran Directorate',
+    'The Auroran Assembly',
+    'The Veil',
+    'The Elysian Commonwealth',
+    'The Corellian Bloc',
+    'The Reach Federation',
+    'The Unaligned',
+  ];
+  assert.deepEqual([...CANONICAL_FACTIONS], expectedCanonical);
+
+  // Lave (sys-0) remains Terran Directorate Coriolis Trade Hub
+  assert.equal(sector[0].name, 'Lave');
+  assert.equal(sector[0].faction, 'The Terran Directorate');
+  assert.equal(sector[0].inhabitants, 'The Terran Directorate');
+  assert.equal(sector[0].stationArchetype, 'coriolis');
+
+  // Every canonical faction and every station archetype appears across the 64 systems
+  const factionCounts = new Map<string, number>();
+  const archetypeCounts = new Map<string, number>();
+  for (const sys of sector) {
+    assert.ok(expectedCanonical.includes(sys.faction), `Unexpected faction: ${sys.faction}`);
+    assert.equal(sys.inhabitants, sys.faction);
+    factionCounts.set(sys.faction, (factionCounts.get(sys.faction) ?? 0) + 1);
+    archetypeCounts.set(
+      sys.stationArchetype,
+      (archetypeCounts.get(sys.stationArchetype) ?? 0) + 1
+    );
+  }
+  for (const f of expectedCanonical) {
+    assert.ok((factionCounts.get(f) ?? 0) >= 3, `Expected at least 3 systems for ${f}`);
+  }
+  for (const arch of ['coriolis', 'torus', 'refinery', 'biosphere', 'freeport'] as const) {
+    assert.ok((archetypeCounts.get(arch) ?? 0) >= 4, `Expected multiple ${arch} stations`);
+    assert.ok(getStationArchetypeLabel(arch).length > 3);
+  }
+
+  // Regional clustering: major faction systems share faction with >= 1 of their 3 nearest neighbors most of the time
+  let majorTotal = 0;
+  let clusteredMatches = 0;
+  for (const sys of sector) {
+    if (sys.faction === 'The Unaligned') continue;
+    majorTotal++;
+    const nearest3 = sector
+      .filter((other) => other.id !== sys.id)
+      .sort((a, b) => distanceLY(sys, a) - distanceLY(sys, b))
+      .slice(0, 3);
+    if (nearest3.some((n) => n.faction === sys.faction)) {
+      clusteredMatches++;
+    }
+  }
+  assert.ok(
+    clusteredMatches / majorTotal >= 0.75,
+    `Expected strong regional faction clustering, got ${clusteredMatches}/${majorTotal}`
+  );
+
+  // The Unaligned are scattered across independent pockets rather than one corner cluster
+  const unaligned = sector.filter((s) => s.faction === 'The Unaligned');
+  const xs = unaligned.map((s) => s.x);
+  const ys = unaligned.map((s) => s.y);
+  assert.ok(Math.max(...xs) - Math.min(...xs) > 12, 'Unaligned should span across the sector X');
+  assert.ok(Math.max(...ys) - Math.min(...ys) > 8, 'Unaligned should span across the sector Y');
+});
+
+test('faction standing tiers, approach comms hails, fuel/repair discounts, and saveState migration work cleanly', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0]; // The Terran Directorate
+  let state = { ...createInitialTradingState(lave), credits: 500, fuel: 2.0, hull: 60 };
+
+  // Tier 0 at start (0% discount)
+  const tier0 = getFactionStanding(lave.faction, state.factionReputation?.[lave.faction]);
+  assert.equal(tier0.tierIndex, 0);
+  assert.equal(tier0.discountRate, 0);
+  assert.equal(tier0.title, 'Unlisted Transit');
+
+  const neutralHail = getApproachCommsHail(lave, tier0.reputation);
+  assert.ok(neutralHail.spoken.includes('The Terran Directorate'));
+
+  // Grant +75 rep -> Tier 2 (Chartered Courier, 10% fuel/repair discount)
+  const promoted = grantFactionReputation(state, lave.faction, 75);
+  state = promoted.state;
+  assert.equal(promoted.promoted, true);
+  assert.equal(promoted.newStanding.tierIndex, 2);
+  assert.equal(promoted.newStanding.title, 'Chartered Courier');
+  assert.equal(promoted.newStanding.discountRate, 0.1);
+
+  const friendlyHail = getApproachCommsHail(lave, promoted.newStanding.reputation);
+  assert.notEqual(friendlyHail.banner, neutralHail.banner);
+
+  // Max tier (250 rep -> 20% discount)
+  const maxPromoted = grantFactionReputation(state, lave.faction, 200);
+  state = maxPromoted.state;
+  assert.equal(maxPromoted.newStanding.tierIndex, 4);
+  assert.equal(maxPromoted.newStanding.discountRate, 0.2);
+  assert.equal(getEffectiveFuelCostPerLy(0.2), 1.6);
+  assert.equal(getEffectiveRepairCostPerPoint(0.2), 1.2);
+
+  // Verify refuelShip and repairHull apply discountRate
+  const fullCostRefuel = refuelShip(state, 0);
+  const discountedRefuel = refuelShip(state, 0.2);
+  assert.ok(discountedRefuel.cost < fullCostRefuel.cost);
+  assert.equal(discountedRefuel.addedLY, 5.0);
+  assert.equal(discountedRefuel.cost, 8.0); // 5.0 LY * 1.6 Cr
+
+  const fullCostRepair = repairHull(state, 0);
+  const discountedRepair = repairHull(state, 0.2);
+  assert.ok(discountedRepair.cost < fullCostRepair.cost);
+  assert.equal(discountedRepair.cost, 48.0); // 40 hull * 1.2 Cr
+
+  // Save/load preserves factionReputation, and legacy saves without factionReputation sanitize cleanly
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+  saveGameToStorage(state, lave, mockStorage);
+  const restored = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(restored.trading.factionReputation?.['The Terran Directorate'], 275);
+  assert.equal(restored.trading.factionReputation?.['The Veil'], 0);
+
+  const legacyJson = JSON.parse(mem.get('coriolis_frontier_save_v1')!);
+  delete legacyJson.factionReputation;
+  mem.set('coriolis_frontier_save_v1', JSON.stringify(legacyJson));
+  const legacyLoaded = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(legacyLoaded.trading.factionReputation?.['The Terran Directorate'], 0);
+});
+
+test('computeSectorTerritoryLayout builds 64 bounded Voronoi cells and deduplicated inter-faction borders', () => {
+  const sector = generateGalaxySector(1984);
+  const layout = computeSectorTerritoryLayout(sector, DEFAULT_TERRITORY_BOUNDS);
+
+  assert.equal(layout.cells.length, 64);
+
+  const cellIds = new Set<string>();
+  const systemById = new Map(sector.map((s) => [s.id, s]));
+
+  for (const cell of layout.cells) {
+    assert.ok(!cellIds.has(cell.systemId), `Duplicate territory cell for ${cell.systemId}`);
+    cellIds.add(cell.systemId);
+
+    const sys = systemById.get(cell.systemId);
+    assert.ok(sys, `Unknown systemId in territory cell: ${cell.systemId}`);
+    assert.equal(cell.faction, sys.faction);
+    assert.ok(cell.vertices.length >= 3, `Expected >= 3 vertices for ${cell.systemId}`);
+
+    for (const v of cell.vertices) {
+      assert.ok(
+        v.x >= DEFAULT_TERRITORY_BOUNDS.minX - 1e-6 &&
+          v.x <= DEFAULT_TERRITORY_BOUNDS.maxX + 1e-6,
+        `Vertex X ${v.x} out of bounds`
+      );
+      assert.ok(
+        v.y >= DEFAULT_TERRITORY_BOUNDS.minY - 1e-6 &&
+          v.y <= DEFAULT_TERRITORY_BOUNDS.maxY + 1e-6,
+        `Vertex Y ${v.y} out of bounds`
+      );
+    }
+  }
+
+  assert.ok(layout.borders.length > 0, 'Expected inter-faction border segments across 64 systems');
+  const borderIds = new Set<string>();
+  const reversePairs = new Set<string>();
+  for (const border of layout.borders) {
+    assert.notEqual(
+      border.factionA,
+      border.factionB,
+      `Border ${border.id} should not separate systems of the same faction`
+    );
+    assert.ok(!borderIds.has(border.id), `Duplicate border ID ${border.id}`);
+    borderIds.add(border.id);
+
+    const [a, b] = border.id.split('__');
+    assert.ok(!reversePairs.has(`${b}__${a}`), `Duplicate reverse border for ${border.id}`);
+    reversePairs.add(border.id);
+
+    const segLength = Math.hypot(border.x2 - border.x1, border.y2 - border.y1);
+    assert.ok(segLength > 1e-5, `Expected non-degenerate border segment for ${border.id}`);
+  }
+});
+
+test('faction signature contracts tailor boards per faction and Veil anomaly surveys complete on jump', () => {
+  const sector = generateGalaxySector(1984);
+
+  const veilSys = sector.find((s) => s.faction === 'The Veil')!;
+  const auroranSys = sector.find((s) => s.faction === 'The Auroran Assembly')!;
+  const elysianSys = sector.find((s) => s.faction === 'The Elysian Commonwealth')!;
+  const corellianSys = sector.find((s) => s.faction === 'The Corellian Bloc')!;
+  const reachSys = sector.find((s) => s.faction === 'The Reach Federation')!;
+  const unalignedSys = sector.find((s) => s.faction === 'The Unaligned')!;
+
+  const veilBoard = generateBulletinBoard(veilSys, sector, 1, 20);
+  const veilSurvey = veilBoard.find((c) => c.type === 'survey')!;
+  assert.ok(veilSurvey, 'The Veil should post a signature survey contract');
+  assert.equal(veilSurvey.signatureTag, 'Veil Anomaly Survey');
+  assert.equal(veilSurvey.issuerFaction, 'The Veil');
+  const veilTarget = sector.find((s) => s.id === veilSurvey.targetSystemId)!;
+  assert.ok(
+    veilTarget.stellarClass === 'black_hole' ||
+      veilTarget.stellarClass === 'pulsar' ||
+      veilTarget.anomalyType !== null,
+    'Veil anomaly survey should target a black hole, pulsar, or anomaly system'
+  );
+
+  // Accept Veil survey, jump to target system -> ready, save/load, then claim
+  let state: TradingState = { ...createInitialTradingState(veilSys), availableContracts: veilBoard };
+  state = acceptContract(state, veilSurvey.id).state;
+  const cannotClaimEarly = claimContractReward(state, veilSurvey.id);
+  assert.equal(cannotClaimEarly.ok, false);
+
+  const surveyStep = advanceSurveyContracts(state, veilTarget.id);
+  assert.equal(surveyStep.newlyReadyContracts.length, 1);
+  assert.equal(surveyStep.newlyReadyContracts[0].status, 'ready');
+  state = surveyStep.state;
+
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+  saveGameToStorage(state, veilTarget, mockStorage);
+  const loaded = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(loaded.trading.activeContracts?.[0].type, 'survey');
+  assert.equal(loaded.trading.activeContracts?.[0].status, 'ready');
+
+  const claimedSurvey = claimContractReward(loaded.trading, veilSurvey.id);
+  assert.equal(claimedSurvey.ok, true);
+  assert.equal(claimedSurvey.rewardCredits, veilSurvey.rewardCredits);
+
+  // Auroran Assembly bulk alloy/mineral order + Foundry assay
+  const auroranBoard = generateBulletinBoard(auroranSys, sector, 1, 35);
+  const auroranHaul = auroranBoard.find((c) => c.type === 'haulage')!;
+  assert.equal(auroranHaul.signatureTag, 'Foundry Bulk Order');
+  assert.ok(
+    auroranHaul.commodityId === 'alloys' || auroranHaul.commodityId === 'minerals',
+    `Expected Auroran bulk order for alloys or minerals, got ${auroranHaul.commodityId}`
+  );
+  const auroranMining = auroranBoard.find((c) => c.type === 'mining')!;
+  assert.ok(auroranMining.targetCount >= 4);
+
+  // Elysian Commonwealth agricultural relief
+  const elysianBoard = generateBulletinBoard(elysianSys, sector, 1, 20);
+  const elysianRelief = elysianBoard.find((c) => c.type === 'haulage')!;
+  assert.equal(elysianRelief.signatureTag, 'Commonwealth Relief');
+  assert.ok(
+    elysianRelief.commodityId === 'food' || elysianRelief.commodityId === 'textiles'
+  );
+
+  // Corellian Bloc arbitrage charter
+  const corellianBoard = generateBulletinBoard(corellianSys, sector, 1, 20);
+  const corellianHaul = corellianBoard.find((c) => c.type === 'haulage')!;
+  assert.equal(corellianHaul.signatureTag, 'Bloc Trade Charter');
+  assert.ok(
+    corellianHaul.commodityId === 'luxury_goods' || corellianHaul.commodityId === 'computers'
+  );
+
+  // Reach Federation frontier recon & marshal warrant
+  const reachBoard = generateBulletinBoard(reachSys, sector, 1, 20);
+  assert.ok(reachBoard.some((c) => c.type === 'survey' && c.signatureTag === 'Federal Recon Order'));
+  assert.ok(reachBoard.some((c) => c.type === 'bounty' && c.signatureTag === 'Federal Marshal Warrant'));
+
+  // The Unaligned freeport hustle
+  const unalignedBoard = generateBulletinBoard(unalignedSys, sector, 1, 20);
+  assert.ok(unalignedBoard.some((c) => c.signatureTag === 'Freeport Hustle'));
+});
+
+test('Tier 3-4 standing unlocks contract payout bonuses and shipyard/outfitting rebates', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0]; // The Terran Directorate (TL 6, Rich Agricultural -> sells Cobra Mk III)
+
+  const tier2 = getFactionStanding('The Terran Directorate', 75);
+  assert.equal(tier2.contractBonusRate, 0);
+  assert.equal(tier2.shipyardRebateRate, 0);
+
+  const tier3 = getFactionStanding('The Terran Directorate', 150);
+  assert.equal(tier3.tierIndex, 3);
+  assert.equal(tier3.contractBonusRate, 0.1);
+  assert.equal(tier3.shipyardRebateRate, 0.06);
+
+  const tier4 = getFactionStanding('The Terran Directorate', 250);
+  assert.equal(tier4.tierIndex, 4);
+  assert.equal(tier4.contractBonusRate, 0.2);
+  assert.equal(tier4.shipyardRebateRate, 0.12);
+
+  // Contract payout bonus math + claimContractReward + advanceBountyContractKill
+  const board = generateBulletinBoard(lave, sector, 1, 20);
+  const mining = board.find((c) => c.type === 'mining')!;
+  const bounty = board.find((c) => c.type === 'bounty')!;
+
+  let state: TradingState = {
+    ...createInitialTradingState(lave),
+    credits: 1000,
+    availableContracts: board,
+  };
+  state = acceptContract(state, mining.id).state;
+  state = acceptContract(state, bounty.id).state;
+
+  for (let i = 0; i < mining.targetCount; i++) {
+    state = advanceMiningContracts(state, lave.id, 1).state;
+  }
+  const expectedMiningPayout = computeEffectiveContractPayout(
+    mining.rewardCredits,
+    tier4.contractBonusRate
+  );
+  assert.ok(expectedMiningPayout.bonusCredits > 0);
+  const claimRes = claimContractReward(state, mining.id, tier4.contractBonusRate);
+  assert.equal(claimRes.ok, true);
+  assert.equal(claimRes.rewardCredits, expectedMiningPayout.totalPayout);
+  assert.equal(claimRes.bonusCredits, expectedMiningPayout.bonusCredits);
+  state = claimRes.state;
+
+  let bountyRes = advanceBountyContractKill(state, bounty.id, tier3.contractBonusRate);
+  for (let k = 1; k < bounty.targetCount; k++) {
+    bountyRes = advanceBountyContractKill(bountyRes.state, bounty.id, tier3.contractBonusRate);
+  }
+  const expectedBountyPayout = computeEffectiveContractPayout(
+    bounty.rewardCredits,
+    tier3.contractBonusRate
+  );
+  assert.equal(bountyRes.rewardCredits, expectedBountyPayout.totalPayout);
+  assert.equal(bountyRes.bonusCredits, expectedBountyPayout.bonusCredits);
+
+  // Outfitting & shipyard rebates (Tier 4 -> 12% off)
+  assert.equal(getEffectiveOutfittingCost(PULSE_LASER_MK2_COST, tier4.shipyardRebateRate), 193.6);
+  const laserRes = purchasePulseLaserMk2(
+    { ...createInitialTradingState(lave), credits: 300 },
+    tier4.shipyardRebateRate
+  );
+  assert.equal(laserRes.ok, true);
+  assert.equal(laserRes.cost, 193.6);
+  assert.equal(laserRes.state.credits, 106.4);
+
+  const cargoRes = purchaseCargoExtension(
+    { ...createInitialTradingState(lave), credits: 300 },
+    tier3.shipyardRebateRate
+  );
+  assert.equal(cargoRes.ok, true);
+  assert.equal(cargoRes.cost, 131.6); // 140 * 0.94
+
+  const quoteStandard = getShipTradeInQuote('courier', 'cobra_mk3', 0);
+  const quoteTier4 = getShipTradeInQuote('courier', 'cobra_mk3', tier4.shipyardRebateRate);
+  assert.equal(quoteTier4.effectivePrice, 572); // 650 * 0.88
+  assert.equal(quoteTier4.rebateSaved, 78);
+  assert.equal(quoteTier4.netCost, 497); // 572 - 75
+  assert.ok(quoteTier4.netCost < quoteStandard.netCost);
+
+  const shipBuy = purchaseShipClass(
+    { ...createInitialTradingState(lave), credits: 500 },
+    'cobra_mk3',
+    lave,
+    tier4.shipyardRebateRate
+  );
+  assert.equal(shipBuy.ok, true);
+  assert.equal(shipBuy.netCost, 497);
+  assert.equal(shipBuy.rebateSaved, 78);
+  assert.equal(shipBuy.state.credits, 3);
+});
+
+
+
+
+
+
 
 
 

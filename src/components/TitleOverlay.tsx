@@ -18,17 +18,8 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   return (
     <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between p-8 md:p-14">
       {/* Top-left subtle sector identifier */}
-      <div className="flex items-center justify-between">
-        <div className="font-mono-tech text-[11px] tracking-[0.26em] uppercase text-[var(--hud-accent-soft)]/80">
-          SECTOR 04 // {savedSummary ? `${savedSummary.systemName.toUpperCase()} CORRIDOR` : 'LAVE CORRIDOR'}
-        </div>
-        <a
-          href="/coriolis-frontier-standalone.html"
-          download="coriolis-frontier-standalone.html"
-          className="pointer-events-auto rounded-md font-mono-tech text-[11px] tracking-[0.16em] uppercase px-3 py-1.5 border border-slate-500/35 bg-[#090d16]/80 text-slate-300 hud-btn-ghost transition-colors"
-        >
-          Export Single HTML
-        </a>
+      <div className="font-mono-tech text-[11px] tracking-[0.26em] uppercase text-[var(--hud-accent-soft)]/80">
+        SECTOR 04 // {savedSummary ? `${savedSummary.systemName.toUpperCase()} CORRIDOR` : 'LAVE CORRIDOR'}
       </div>
 
       {/* Main Title Lockup over calm left negative space */}

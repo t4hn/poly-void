@@ -133,6 +133,15 @@ export class RadarHUD {
       } else if (blip.kind === 'pirate') {
         color = '#f87171';
         size = 4.6;
+      } else if (blip.kind === 'comet') {
+        color = '#67e8f9';
+        size = 4.2;
+      } else if (blip.kind === 'nebula') {
+        color = '#f472b6';
+        size = 6.2;
+      } else if (blip.kind === 'derelict') {
+        color = '#fbbf24';
+        size = 4.6;
       }
 
       // Base ring on the scanner plane
@@ -209,6 +218,33 @@ export class RadarHUD {
         ctx.strokeStyle = '#fecaca';
         ctx.lineWidth = 1;
         ctx.stroke();
+      } else if (blip.kind === 'comet') {
+        ctx.beginPath();
+        ctx.moveTo(baseX - 4, tipY + 2);
+        ctx.lineTo(baseX + 3, tipY - 2);
+        ctx.strokeStyle = '#a5f3fc';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(baseX + 3, tipY - 2, 2.4, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+      } else if (blip.kind === 'nebula') {
+        ctx.beginPath();
+        ctx.setLineDash([2, 2]);
+        ctx.arc(baseX, tipY, size, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(244, 114, 182, 0.2)';
+        ctx.fill();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      } else if (blip.kind === 'derelict') {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(baseX - 3.5, tipY - 3.5, 7, 7);
+        ctx.fillStyle = '#fde68a';
+        ctx.fillRect(baseX - 1.2, tipY - 1.2, 2.4, 2.4);
       } else {
         ctx.beginPath();
         ctx.arc(baseX, tipY, size, 0, Math.PI * 2);

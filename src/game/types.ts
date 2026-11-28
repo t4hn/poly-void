@@ -26,9 +26,32 @@ export type TargetKind =
   | 'asteroid'
   | 'canister'
   | 'shuttle'
-  | 'pirate';
+  | 'pirate'
+  | 'comet'
+  | 'nebula'
+  | 'derelict';
+
+export type StellarClass = 'standard' | 'black_hole' | 'pulsar';
+
+export type SpaceAnomalyType = 'comet' | 'nebula' | 'derelict';
 
 export type PlanetArchetype = 'terrestrial' | 'arid' | 'volcanic' | 'gas_giant';
+
+export type FactionName =
+  | 'The Terran Directorate'
+  | 'The Auroran Assembly'
+  | 'The Veil'
+  | 'The Elysian Commonwealth'
+  | 'The Corellian Bloc'
+  | 'The Reach Federation'
+  | 'The Unaligned';
+
+export type StationArchetype =
+  | 'coriolis'
+  | 'torus'
+  | 'refinery'
+  | 'biosphere'
+  | 'freeport';
 
 export type EconomyType =
   | 'Rich Industrial'
@@ -45,6 +68,30 @@ export type SalvageCommodityId =
   | 'alloys'
   | 'machinery'
   | 'luxury_goods';
+
+export type ShipClassId = 'courier' | 'cobra_mk3' | 'asp_explorer' | 'python_corvette';
+
+export interface ShipClassSpec {
+  id: ShipClassId;
+  name: string;
+  role: string;
+  description: string;
+  price: number;
+  tradeInValue: number;
+  baseCargoCapacity: number;
+  maxFuelLY: number;
+  baseHull: number;
+  baseShield: number;
+  maxSpeedMps: number;
+  turnRateMultiplier: number;
+  laserDamageMultiplier: number;
+  heatPerShotMultiplier: number;
+  cannonOffsets: number[];
+  chaseDistance: number;
+  chaseHeight: number;
+  minTechLevel: number;
+  allowedEconomies: EconomyType[] | null;
+}
 
 export interface ShipUpgrades {
   cargoBayTier: number;
@@ -66,7 +113,14 @@ export interface StarSystem {
   techLevel: number; // 1..12
   economy: EconomyType;
   securityLevel: SecurityLevel;
-  inhabitants: string;
+  inhabitants: FactionName;
+  faction: FactionName;
+  stationArchetype: StationArchetype;
+  stationName: string;
+  stellarClass: StellarClass;
+  anomalyType: SpaceAnomalyType | null;
+  anomalyName?: string;
+  anomalyPaletteHex?: number;
 }
 
 export interface Vec3Like {
@@ -78,7 +132,7 @@ export interface Vec3Like {
 export interface NavWaypointSummary {
   id: string;
   name: string;
-  kind: 'station' | 'planet' | 'star' | 'asteroid_belt' | 'pirate';
+  kind: 'station' | 'planet' | 'star' | 'asteroid_belt' | 'pirate' | 'comet' | 'nebula' | 'derelict';
   distanceMeters: number;
   subtitle: string;
 }
@@ -159,6 +213,13 @@ export interface HudSnapshot {
   currentSystemName: string;
   currentSystemEconomy: EconomyType;
   currentSystemSecurity: SecurityLevel;
+  currentSystemFaction: FactionName;
+  currentStationArchetype: StationArchetype;
+  currentStationName: string;
+  currentStellarClass: StellarClass;
+  currentAnomalyType: SpaceAnomalyType | null;
+  currentAnomalyName: string | null;
+  gravityPullPct: number;
   selectedJumpSystemName: string | null;
   selectedJumpDistanceLY: number | null;
   canJumpSelected: boolean;
@@ -168,6 +229,8 @@ export interface HudSnapshot {
   hyperspaceFlash: number; // 0 to 1
   isScoopingFuel: boolean;
   sunDistanceMeters: number;
+  shipId: ShipClassId;
+  shipName: string;
   upgrades: ShipUpgrades;
   asteroidsCleared: number;
   pirateKills: number;
@@ -188,6 +251,33 @@ export interface HudSnapshot {
   lockedWaypointId: string;
   docking: DockingAlignment;
   alertMessage: string | null;
+  activeContracts: Contract[];
+}
+
+export type ContractType = 'haulage' | 'bounty' | 'mining' | 'survey';
+
+export type ContractStatus = 'active' | 'ready' | 'completed';
+
+export interface Contract {
+  id: string;
+  type: ContractType;
+  title: string;
+  description: string;
+  issuerSystemId: string;
+  issuerSystemName: string;
+  issuerFaction?: FactionName;
+  signatureTag?: string;
+  targetSystemId: string;
+  targetSystemName: string;
+  distanceLY: number;
+  commodityId?: string;
+  commodityName?: string;
+  bountyTargetName?: string;
+  bountyArchetypeIndex?: number;
+  targetCount: number;
+  progress: number;
+  rewardCredits: number;
+  status: ContractStatus;
 }
 
 export interface CommodityMarketItem {
@@ -199,6 +289,15 @@ export interface CommodityMarketItem {
   stock: number;
   category: 'Provisions' | 'Materials' | 'Industrial' | 'High-Tech';
   trend: 'up' | 'down' | 'flat';
+}
+
+export interface VisitedMarketRecord {
+  systemId: string;
+  systemName: string;
+  economy: EconomyType;
+  recordedAt: number;
+  prices: Record<string, number>;
+  stocks: Record<string, number>;
 }
 
 export type CargoManifest = Record<string, number>;
@@ -213,10 +312,18 @@ export interface TradingState {
   hull: number;
   maxHull: number;
   pirateKills: number;
+  shipId?: ShipClassId;
   upgrades: ShipUpgrades;
   systemId: string;
   systemName: string;
   economy: EconomyType;
   techLevel: number;
   market: CommodityMarketItem[];
+  availableContracts?: Contract[];
+  activeContracts?: Contract[];
+  contractsSystemId?: string;
+  completedContractsCount?: number;
+  discoveredSystemIds?: string[];
+  visitedMarkets?: Record<string, VisitedMarketRecord>;
+  factionReputation?: Partial<Record<FactionName, number>>;
 }

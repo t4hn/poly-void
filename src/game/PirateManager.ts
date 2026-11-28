@@ -80,6 +80,8 @@ export interface PirateShip {
   maneuverTimer: number;
   strafeSign: number;
   destroyed: boolean;
+  missionContractId?: string;
+  isMissionTarget?: boolean;
 }
 
 export interface EnemyLaserBolt {
@@ -214,24 +216,32 @@ export class PirateManager {
   public spawnPirateNearPlayer(
     playerPos: THREE.Vector3,
     playerForward: THREE.Vector3,
-    rollSeed = Math.random()
+    rollSeed = Math.random(),
+    options?: {
+      customName?: string;
+      archetypeIndex?: number;
+      missionContractId?: string;
+      spawnDistOverride?: number;
+      sideSignOverride?: number;
+    }
   ): PirateShip {
-    const archIdx = Math.min(
-      PIRATE_ARCHETYPES.length - 1,
-      Math.floor(rollSeed * PIRATE_ARCHETYPES.length)
-    );
+    const archIdx =
+      typeof options?.archetypeIndex === 'number'
+        ? Math.max(0, Math.min(PIRATE_ARCHETYPES.length - 1, options.archetypeIndex))
+        : Math.min(PIRATE_ARCHETYPES.length - 1, Math.floor(rollSeed * PIRATE_ARCHETYPES.length));
     const arch = PIRATE_ARCHETYPES[archIdx];
     const { meshGroup, bodyMat, baseColorHex } = this.buildRaiderMesh(arch);
 
     // Spawn 2.1 - 2.6 km ahead in a flanking cone so player spots them right after mass-lock drop
-    const sideAngle = ((this.idCounter % 2 === 0 ? 1 : -1) * (0.28 + (rollSeed * 0.35))) % Math.PI;
+    const sideSign = options?.sideSignOverride ?? (this.idCounter % 2 === 0 ? 1 : -1);
+    const sideAngle = (sideSign * (0.28 + rollSeed * 0.35)) % Math.PI;
     const fwd = playerForward.clone().normalize();
     const right = new THREE.Vector3().crossVectors(fwd, _upAxis);
     if (right.lengthSq() < 0.001) right.set(1, 0, 0);
     right.normalize();
     const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
 
-    const spawnDist = 2150 + rollSeed * 420;
+    const spawnDist = options?.spawnDistOverride ?? 2150 + rollSeed * 420;
     const spawnPos = playerPos
       .clone()
       .addScaledVector(fwd, spawnDist * Math.cos(sideAngle))
@@ -248,7 +258,7 @@ export class PirateManager {
     const id = `pirate-${++this.idCounter}`;
     const pirate: PirateShip = {
       id,
-      name: arch.name,
+      name: options?.customName ?? arch.name,
       group: meshGroup,
       bodyMat,
       baseColorHex,
@@ -272,9 +282,33 @@ export class PirateManager {
       maneuverTimer: 8,
       strafeSign: this.idCounter % 2 === 0 ? 1 : -1,
       destroyed: false,
+      missionContractId: options?.missionContractId,
+      isMissionTarget: Boolean(options?.missionContractId),
     };
     this.pirates.push(pirate);
     return pirate;
+  }
+
+  public spawnMissionPirate(
+    playerPos: THREE.Vector3,
+    playerForward: THREE.Vector3,
+    params: {
+      contractId: string;
+      targetName: string;
+      archetypeIndex?: number;
+      wingIndex?: number;
+    }
+  ): PirateShip {
+    const wing = params.wingIndex ?? 0;
+    const displayName =
+      wing === 0 ? params.targetName : `${params.targetName} Escort`;
+    return this.spawnPirateNearPlayer(playerPos, playerForward, 0.35 + wing * 0.2, {
+      customName: displayName,
+      archetypeIndex: params.archetypeIndex,
+      missionContractId: params.contractId,
+      spawnDistOverride: 1850 + wing * 260,
+      sideSignOverride: wing % 2 === 0 ? 1 : -1,
+    });
   }
 
   public damagePirate(
@@ -382,8 +416,9 @@ export class PirateManager {
       _toPlayer.copy(playerPos).sub(p.position);
       const dist = _toPlayer.length();
 
-      // Despawn cleanly if player outruns pirate past 7.5 km
-      if (dist > 7500) {
+      // Despawn cleanly if player outruns pirate (mission targets persist much farther)
+      const maxRange = p.isMissionTarget ? 18000 : 7500;
+      if (dist > maxRange) {
         p.destroyed = true;
         this.group.remove(p.group);
         this.pirates.splice(i, 1);

@@ -1,13 +1,28 @@
 import { getCombatRankProgress } from './combat';
+import {
+  addFactionReputation,
+  createInitialFactionReputation,
+  type FactionStandingTier,
+} from './factions';
+import {
+  DEFAULT_SHIP_ID,
+  computeShipCapacities,
+  getShipClassSpec,
+  getShipTradeInQuote,
+  isShipSoldAtSystem,
+} from './ships';
 import type {
   CargoManifest,
   CombatRank,
   CommodityMarketItem,
   EconomyType,
+  FactionName,
   SalvageCommodityId,
+  ShipClassId,
   ShipUpgrades,
   StarSystem,
   TradingState,
+  VisitedMarketRecord,
 } from './types';
 
 export const INITIAL_CREDITS = 100.0;
@@ -36,16 +51,30 @@ export function createDefaultUpgrades(): ShipUpgrades {
   };
 }
 
-export function getCargoUpgradeCost(currentTier: number): number {
-  return CARGO_UPGRADE_BASE_COST + currentTier * CARGO_UPGRADE_STEP_COST;
+export function getEffectiveOutfittingCost(baseCost: number, rebateRate = 0): number {
+  const clamped = Math.max(0, Math.min(0.35, rebateRate));
+  return Math.round(baseCost * (1 - clamped) * 10) / 10;
 }
 
-export function getMaxHullForUpgrades(upgrades: ShipUpgrades): number {
-  return upgrades.shieldBooster ? 150 : 100;
+export function getCargoUpgradeCost(currentTier: number, rebateRate = 0): number {
+  const base = CARGO_UPGRADE_BASE_COST + currentTier * CARGO_UPGRADE_STEP_COST;
+  return getEffectiveOutfittingCost(base, rebateRate);
 }
 
-export function getMaxShieldForUpgrades(upgrades: ShipUpgrades): number {
-  return upgrades.shieldBooster ? 150 : 100;
+export function getMaxHullForUpgrades(
+  upgrades: ShipUpgrades,
+  shipId: ShipClassId = DEFAULT_SHIP_ID
+): number {
+  const spec = getShipClassSpec(shipId);
+  return Math.round(spec.baseHull * (upgrades.shieldBooster ? 1.5 : 1));
+}
+
+export function getMaxShieldForUpgrades(
+  upgrades: ShipUpgrades,
+  shipId: ShipClassId = DEFAULT_SHIP_ID
+): number {
+  const spec = getShipClassSpec(shipId);
+  return Math.round(spec.baseShield * (upgrades.shieldBooster ? 1.5 : 1));
 }
 
 const BASE_COMMODITIES: Omit<CommodityMarketItem, 'price' | 'stock' | 'trend'>[] = [
@@ -151,24 +180,72 @@ export function getCargoUsed(cargo: CargoManifest): number {
   return Object.values(cargo).reduce((sum, qty) => sum + Math.max(0, qty), 0);
 }
 
+export function createVisitedMarketRecord(
+  system: Pick<StarSystem, 'id' | 'name' | 'economy'>,
+  market: CommodityMarketItem[],
+  now = Date.now()
+): VisitedMarketRecord {
+  const prices: Record<string, number> = {};
+  const stocks: Record<string, number> = {};
+  for (const item of market) {
+    prices[item.id] = Math.round(item.price * 10) / 10;
+    stocks[item.id] = Math.max(0, Math.floor(item.stock));
+  }
+  return {
+    systemId: system.id,
+    systemName: system.name,
+    economy: system.economy,
+    recordedAt: now,
+    prices,
+    stocks,
+  };
+}
+
+export function recordVisitedMarket(
+  state: TradingState,
+  system: Pick<StarSystem, 'id' | 'name' | 'economy'>,
+  now = Date.now()
+): TradingState {
+  const record = createVisitedMarketRecord(system, state.market, now);
+  return {
+    ...state,
+    visitedMarkets: {
+      ...(state.visitedMarkets ?? {}),
+      [system.id]: record,
+    },
+  };
+}
+
 export function createInitialTradingState(system: StarSystem): TradingState {
   const upgrades = createDefaultUpgrades();
+  const initialMarket = createStationMarket(system, 1);
+  const capacities = computeShipCapacities(DEFAULT_SHIP_ID, upgrades);
   return {
     credits: INITIAL_CREDITS,
-    cargoCapacity: INITIAL_CARGO_CAPACITY,
+    cargoCapacity: capacities.cargoCapacity,
     cargo: {},
     avgCostBasis: {},
-    fuel: INITIAL_FUEL_LY,
-    maxFuel: MAX_FUEL_LY,
-    hull: getMaxHullForUpgrades(upgrades),
-    maxHull: getMaxHullForUpgrades(upgrades),
+    fuel: capacities.maxFuel,
+    maxFuel: capacities.maxFuel,
+    hull: capacities.maxHull,
+    maxHull: capacities.maxHull,
     pirateKills: 0,
+    shipId: DEFAULT_SHIP_ID,
     upgrades,
     systemId: system.id,
     systemName: system.name,
     economy: system.economy,
     techLevel: system.techLevel,
-    market: createStationMarket(system, 1),
+    market: initialMarket,
+    availableContracts: [],
+    activeContracts: [],
+    contractsSystemId: system.id,
+    completedContractsCount: 0,
+    discoveredSystemIds: [system.id],
+    visitedMarkets: {
+      [system.id]: createVisitedMarketRecord(system, initialMarket),
+    },
+    factionReputation: createInitialFactionReputation(),
   };
 }
 
@@ -290,19 +367,31 @@ export function sellCommodity(
   };
 }
 
+export function getEffectiveFuelCostPerLy(discountRate = 0): number {
+  const clamped = Math.max(0, Math.min(0.5, discountRate));
+  return Math.round(FUEL_COST_PER_LY * (1 - clamped) * 100) / 100;
+}
+
+export function getEffectiveRepairCostPerPoint(discountRate = 0): number {
+  const clamped = Math.max(0, Math.min(0.5, discountRate));
+  return Math.round(HULL_REPAIR_COST_PER_POINT * (1 - clamped) * 100) / 100;
+}
+
 export function refuelShip(
-  state: TradingState
+  state: TradingState,
+  discountRate = 0
 ): { state: TradingState; ok: boolean; addedLY: number; cost: number } {
   const missingLY = Math.max(0, Math.round((state.maxFuel - state.fuel) * 10) / 10);
   if (missingLY <= 0.05) {
     return { state, ok: false, addedLY: 0, cost: 0 };
   }
-  const affordableLY = Math.floor((state.credits / FUEL_COST_PER_LY) * 10) / 10;
+  const unitCost = getEffectiveFuelCostPerLy(discountRate);
+  const affordableLY = Math.floor((state.credits / unitCost) * 10) / 10;
   const addedLY = Math.min(missingLY, affordableLY);
   if (addedLY <= 0.05) {
     return { state, ok: false, addedLY: 0, cost: 0 };
   }
-  const cost = Math.round(addedLY * FUEL_COST_PER_LY * 10) / 10;
+  const cost = Math.round(addedLY * unitCost * 10) / 10;
   return {
     ok: true,
     addedLY,
@@ -315,17 +404,21 @@ export function refuelShip(
   };
 }
 
-export function repairHull(state: TradingState): { state: TradingState; ok: boolean; cost: number } {
+export function repairHull(
+  state: TradingState,
+  discountRate = 0
+): { state: TradingState; ok: boolean; cost: number } {
   const missing = Math.max(0, state.maxHull - Math.round(state.hull));
   if (missing === 0) return { state, ok: false, cost: 0 };
 
+  const unitCost = getEffectiveRepairCostPerPoint(discountRate);
   const affordablePoints = Math.min(
     missing,
-    Math.floor(state.credits / HULL_REPAIR_COST_PER_POINT)
+    Math.floor((state.credits + 0.001) / unitCost)
   );
   if (affordablePoints <= 0) return { state, ok: false, cost: 0 };
 
-  const cost = Math.round(affordablePoints * HULL_REPAIR_COST_PER_POINT * 10) / 10;
+  const cost = Math.round(affordablePoints * unitCost * 10) / 10;
   return {
     ok: true,
     cost,
@@ -337,13 +430,62 @@ export function repairHull(state: TradingState): { state: TradingState; ok: bool
   };
 }
 
+export function grantFactionReputation(
+  state: TradingState,
+  faction: FactionName,
+  amount: number
+): {
+  state: TradingState;
+  promoted: boolean;
+  newStanding: FactionStandingTier;
+} {
+  const res = addFactionReputation(state.factionReputation, faction, amount);
+  return {
+    promoted: res.promoted,
+    newStanding: res.newStanding,
+    state: {
+      ...state,
+      factionReputation: res.nextMap,
+    },
+  };
+}
+
 export function purchaseCargoExtension(
-  state: TradingState
+  state: TradingState,
+  rebateRate = 0
 ): { state: TradingState; ok: boolean; cost: number; error?: string } {
   if (state.upgrades.cargoBayTier >= CARGO_UPGRADE_MAX_TIER) {
     return { state, ok: false, cost: 0, error: 'Cargo Bay at maximum tier' };
   }
-  const cost = getCargoUpgradeCost(state.upgrades.cargoBayTier);
+  const cost = getCargoUpgradeCost(state.upgrades.cargoBayTier, rebateRate);
+  if (state.credits + 0.001 < cost) {
+    return { state, ok: false, cost, error: 'Insufficient credits' };
+  }
+  const nextUpgrades: ShipUpgrades = {
+    ...state.upgrades,
+    cargoBayTier: state.upgrades.cargoBayTier + 1,
+  };
+  const nextCap = computeShipCapacities(state.shipId, nextUpgrades).cargoCapacity;
+  return {
+    ok: true,
+    cost,
+    state: {
+      ...state,
+      credits: Math.max(0, Math.round((state.credits - cost) * 10) / 10),
+      cargoCapacity: nextCap,
+      upgrades: nextUpgrades,
+    },
+  };
+}
+
+export function purchasePulseLaserMk2(
+  state: TradingState,
+  rebateRate = 0
+): { state: TradingState; ok: boolean; cost: number; error?: string } {
+  const cost = getEffectiveOutfittingCost(PULSE_LASER_MK2_COST, rebateRate);
+  if (state.upgrades.pulseLaserMk2) {
+    return { state, ok: false, cost: 0, error: 'Already installed' };
+  }
   if (state.credits + 0.001 < cost) {
     return { state, ok: false, cost, error: 'Insufficient credits' };
   }
@@ -353,29 +495,6 @@ export function purchaseCargoExtension(
     state: {
       ...state,
       credits: Math.max(0, Math.round((state.credits - cost) * 10) / 10),
-      cargoCapacity: state.cargoCapacity + CARGO_UPGRADE_INCREMENT,
-      upgrades: {
-        ...state.upgrades,
-        cargoBayTier: state.upgrades.cargoBayTier + 1,
-      },
-    },
-  };
-}
-
-export function purchasePulseLaserMk2(
-  state: TradingState
-): { state: TradingState; ok: boolean; error?: string } {
-  if (state.upgrades.pulseLaserMk2) {
-    return { state, ok: false, error: 'Already installed' };
-  }
-  if (state.credits + 0.001 < PULSE_LASER_MK2_COST) {
-    return { state, ok: false, error: 'Insufficient credits' };
-  }
-  return {
-    ok: true,
-    state: {
-      ...state,
-      credits: Math.max(0, Math.round((state.credits - PULSE_LASER_MK2_COST) * 10) / 10),
       upgrades: {
         ...state.upgrades,
         pulseLaserMk2: true,
@@ -385,46 +504,137 @@ export function purchasePulseLaserMk2(
 }
 
 export function purchaseShieldBooster(
-  state: TradingState
-): { state: TradingState; ok: boolean; error?: string } {
+  state: TradingState,
+  rebateRate = 0
+): { state: TradingState; ok: boolean; cost: number; error?: string } {
+  const cost = getEffectiveOutfittingCost(SHIELD_BOOSTER_COST, rebateRate);
   if (state.upgrades.shieldBooster) {
-    return { state, ok: false, error: 'Already installed' };
+    return { state, ok: false, cost: 0, error: 'Already installed' };
   }
-  if (state.credits + 0.001 < SHIELD_BOOSTER_COST) {
-    return { state, ok: false, error: 'Insufficient credits' };
+  if (state.credits + 0.001 < cost) {
+    return { state, ok: false, cost, error: 'Insufficient credits' };
   }
+  const prevMaxHull = getMaxHullForUpgrades(state.upgrades, state.shipId);
   const nextUpgrades: ShipUpgrades = { ...state.upgrades, shieldBooster: true };
-  const nextMaxHull = getMaxHullForUpgrades(nextUpgrades);
+  const nextMaxHull = getMaxHullForUpgrades(nextUpgrades, state.shipId);
+  const hullGain = Math.max(0, nextMaxHull - prevMaxHull);
   return {
     ok: true,
+    cost,
     state: {
       ...state,
-      credits: Math.max(0, Math.round((state.credits - SHIELD_BOOSTER_COST) * 10) / 10),
+      credits: Math.max(0, Math.round((state.credits - cost) * 10) / 10),
       maxHull: nextMaxHull,
-      hull: Math.min(nextMaxHull, Math.round(state.hull) + 50),
+      hull: Math.min(nextMaxHull, Math.round(state.hull) + hullGain),
       upgrades: nextUpgrades,
     },
   };
 }
 
 export function purchaseFuelScoop(
-  state: TradingState
-): { state: TradingState; ok: boolean; error?: string } {
+  state: TradingState,
+  rebateRate = 0
+): { state: TradingState; ok: boolean; cost: number; error?: string } {
+  const cost = getEffectiveOutfittingCost(FUEL_SCOOP_COST, rebateRate);
   if (state.upgrades.fuelScoop) {
-    return { state, ok: false, error: 'Already installed' };
+    return { state, ok: false, cost: 0, error: 'Already installed' };
   }
-  if (state.credits + 0.001 < FUEL_SCOOP_COST) {
-    return { state, ok: false, error: 'Insufficient credits' };
+  if (state.credits + 0.001 < cost) {
+    return { state, ok: false, cost, error: 'Insufficient credits' };
   }
   return {
     ok: true,
+    cost,
     state: {
       ...state,
-      credits: Math.max(0, Math.round((state.credits - FUEL_SCOOP_COST) * 10) / 10),
+      credits: Math.max(0, Math.round((state.credits - cost) * 10) / 10),
       upgrades: {
         ...state.upgrades,
         fuelScoop: true,
       },
+    },
+  };
+}
+
+export function purchaseShipClass(
+  state: TradingState,
+  targetShipId: ShipClassId,
+  system: Pick<StarSystem, 'techLevel' | 'economy'>,
+  rebateRate = 0
+): {
+  state: TradingState;
+  ok: boolean;
+  netCost: number;
+  tradeInCredit: number;
+  rebateSaved: number;
+  shipName?: string;
+  error?: string;
+} {
+  const currentShipId = state.shipId ?? DEFAULT_SHIP_ID;
+  if (currentShipId === targetShipId) {
+    return {
+      state,
+      ok: false,
+      netCost: 0,
+      tradeInCredit: 0,
+      rebateSaved: 0,
+      error: 'Already piloting this hull',
+    };
+  }
+
+  const targetSpec = getShipClassSpec(targetShipId);
+  const availability = isShipSoldAtSystem(targetSpec, system);
+  if (!availability.available) {
+    return {
+      state,
+      ok: false,
+      netCost: 0,
+      tradeInCredit: 0,
+      rebateSaved: 0,
+      error: availability.reason ?? 'Ship not stocked at this station',
+    };
+  }
+
+  const newCapacities = computeShipCapacities(targetShipId, state.upgrades);
+  const cargoUsed = getCargoUsed(state.cargo);
+  if (cargoUsed > newCapacities.cargoCapacity) {
+    return {
+      state,
+      ok: false,
+      netCost: 0,
+      tradeInCredit: 0,
+      rebateSaved: 0,
+      error: `Sell or unload ${cargoUsed - newCapacities.cargoCapacity}t cargo before switching to ${targetSpec.name}`,
+    };
+  }
+
+  const quote = getShipTradeInQuote(currentShipId, targetShipId, rebateRate);
+  if (quote.netCost > 0 && state.credits + 0.001 < quote.netCost) {
+    return {
+      state,
+      ok: false,
+      netCost: quote.netCost,
+      tradeInCredit: quote.tradeInCredit,
+      rebateSaved: quote.rebateSaved,
+      error: 'Insufficient credits',
+    };
+  }
+
+  return {
+    ok: true,
+    netCost: quote.netCost,
+    tradeInCredit: quote.tradeInCredit,
+    rebateSaved: quote.rebateSaved,
+    shipName: targetSpec.name,
+    state: {
+      ...state,
+      shipId: targetShipId,
+      credits: Math.max(0, Math.round((state.credits - quote.netCost) * 10) / 10),
+      cargoCapacity: newCapacities.cargoCapacity,
+      maxFuel: newCapacities.maxFuel,
+      fuel: newCapacities.maxFuel,
+      maxHull: newCapacities.maxHull,
+      hull: newCapacities.maxHull,
     },
   };
 }
@@ -560,15 +770,25 @@ export interface SystemTradeHints {
   bestExports: SystemCommodityHint[];
   highDemand: SystemCommodityHint[];
   cargoQuotes: CargoRouteQuote[];
+  priceSource: 'logged' | 'estimated';
 }
 
 export function getSystemTradeHints(
   system: Pick<StarSystem, 'index' | 'economy' | 'techLevel'>,
   cargo: CargoManifest = {},
-  avgCostBasis: Record<string, number> = {}
+  avgCostBasis: Record<string, number> = {},
+  visitedMarket: VisitedMarketRecord | null = null
 ): SystemTradeHints {
   const factors = ECONOMY_PRICE_FACTORS[system.economy];
-  const market = createStationMarket(system, 1);
+  const baseMarket = createStationMarket(system, 1);
+  const priceSource: 'logged' | 'estimated' = visitedMarket ? 'logged' : 'estimated';
+
+  const market = baseMarket.map((item) => {
+    const logged = visitedMarket?.prices[item.id];
+    return typeof logged === 'number' && Number.isFinite(logged) && logged > 0
+      ? { ...item, price: Math.round(logged * 10) / 10 }
+      : item;
+  });
 
   const enriched: SystemCommodityHint[] = market.map((item) => ({
     id: item.id,
@@ -636,6 +856,106 @@ export function getSystemTradeHints(
     bestExports,
     highDemand,
     cargoQuotes,
+    priceSource,
   };
 }
+
+export interface VisitedPriceArbitrage {
+  commodityId: string;
+  commodityName: string;
+  direction: 'import_to_here' | 'export_from_here';
+  partnerSystemId: string;
+  partnerSystemName: string;
+  localPrice: number;
+  partnerPrice: number;
+  profitPerTon: number;
+  localPriceSource: 'logged' | 'estimated';
+}
+
+export interface TradeMemoryAdvisorResult {
+  inspectedRecord: VisitedMarketRecord | null;
+  localPriceSource: 'logged' | 'estimated';
+  visitedStationCount: number;
+  bestImportToHere: VisitedPriceArbitrage[];
+  bestExportFromHere: VisitedPriceArbitrage[];
+}
+
+export function computeTradeMemoryAdvice(
+  inspectedSystem: Pick<StarSystem, 'id' | 'index' | 'economy' | 'techLevel'>,
+  visitedMarkets: Record<string, VisitedMarketRecord> = {}
+): TradeMemoryAdvisorResult {
+  const inspectedRecord = visitedMarkets[inspectedSystem.id] ?? null;
+  const localPriceSource: 'logged' | 'estimated' = inspectedRecord ? 'logged' : 'estimated';
+  const fallbackMarket = createStationMarket(inspectedSystem, 1);
+
+  const localPriceById: Record<string, number> = {};
+  for (const item of fallbackMarket) {
+    const logged = inspectedRecord?.prices[item.id];
+    localPriceById[item.id] =
+      typeof logged === 'number' && Number.isFinite(logged) && logged > 0
+        ? Math.round(logged * 10) / 10
+        : item.price;
+  }
+
+  const otherLogs = Object.values(visitedMarkets).filter(
+    (rec) => rec.systemId !== inspectedSystem.id
+  );
+
+  const imports: VisitedPriceArbitrage[] = [];
+  const exports: VisitedPriceArbitrage[] = [];
+
+  for (const partner of otherLogs) {
+    for (const comm of BASE_COMMODITIES) {
+      const partnerPrice = partner.prices[comm.id];
+      if (typeof partnerPrice !== 'number' || !Number.isFinite(partnerPrice) || partnerPrice <= 0) {
+        continue;
+      }
+      const localPrice = localPriceById[comm.id];
+      if (typeof localPrice !== 'number' || !Number.isFinite(localPrice)) continue;
+
+      const partnerStock = partner.stocks[comm.id] ?? 10;
+      const importSpread = Math.round((localPrice - partnerPrice) * 10) / 10;
+      if (importSpread >= 4 && partnerStock > 0) {
+        imports.push({
+          commodityId: comm.id,
+          commodityName: comm.name,
+          direction: 'import_to_here',
+          partnerSystemId: partner.systemId,
+          partnerSystemName: partner.systemName,
+          localPrice,
+          partnerPrice: Math.round(partnerPrice * 10) / 10,
+          profitPerTon: importSpread,
+          localPriceSource,
+        });
+      }
+
+      const exportSpread = Math.round((partnerPrice - localPrice) * 10) / 10;
+      if (exportSpread >= 4) {
+        exports.push({
+          commodityId: comm.id,
+          commodityName: comm.name,
+          direction: 'export_from_here',
+          partnerSystemId: partner.systemId,
+          partnerSystemName: partner.systemName,
+          localPrice,
+          partnerPrice: Math.round(partnerPrice * 10) / 10,
+          profitPerTon: exportSpread,
+          localPriceSource,
+        });
+      }
+    }
+  }
+
+  imports.sort((a, b) => b.profitPerTon - a.profitPerTon);
+  exports.sort((a, b) => b.profitPerTon - a.profitPerTon);
+
+  return {
+    inspectedRecord,
+    localPriceSource,
+    visitedStationCount: Object.keys(visitedMarkets).length,
+    bestImportToHere: imports.slice(0, 3),
+    bestExportFromHere: exports.slice(0, 3),
+  };
+}
+
 

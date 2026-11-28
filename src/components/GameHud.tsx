@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { getFactionSpec, getStationArchetypeLabel } from '../game/factions';
 import {
   computeMouseSteerAxes,
   formatDistance,
@@ -18,6 +19,11 @@ interface GameHudProps {
   onSelectTarget: (id: string) => void;
   onToggleStarMap: () => void;
   onTriggerJump: () => void;
+  routeSummary?: {
+    destinationName: string;
+    remainingHops: number;
+    needsRefuelNext: boolean;
+  } | null;
 }
 
 function describeArc(
@@ -49,6 +55,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSelectTarget,
   onToggleStarMap,
   onTriggerJump,
+  routeSummary = null,
 }) => {
   const [showControls, setShowControls] = useState(false);
   const [targetPanelExpanded, setTargetPanelExpanded] = useState(false);
@@ -307,7 +314,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                   ? 'border-violet-400/85'
                   : target.kind === 'canister'
                     ? 'border-emerald-400/85'
-                    : 'border-amber-400/80'
+                    : target.kind === 'comet'
+                      ? 'border-cyan-300/90'
+                      : target.kind === 'nebula'
+                        ? 'border-fuchsia-400/85'
+                        : 'border-amber-400/80'
             }`}
             style={{
               clipPath:
@@ -346,9 +357,15 @@ export const GameHud: React.FC<GameHudProps> = ({
                   ? '#f87171'
                   : target.kind === 'planet'
                     ? '#a78bfa'
-                    : target.kind === 'star' || target.kind === 'asteroid_belt'
-                      ? '#fbbf24'
-                      : 'var(--hud-accent)'
+                    : target.kind === 'comet'
+                      ? '#67e8f9'
+                      : target.kind === 'nebula'
+                        ? '#f472b6'
+                        : target.kind === 'star' ||
+                            target.kind === 'asteroid_belt' ||
+                            target.kind === 'derelict'
+                          ? '#fbbf24'
+                          : 'var(--hud-accent)'
               }
               stroke="#090d16"
               strokeWidth="1.5"
@@ -606,6 +623,16 @@ export const GameHud: React.FC<GameHudProps> = ({
         </div>
       )}
 
+      {/* Black Hole Gravity Well Pull Indicator */}
+      {hud.gravityPullPct > 0.05 && hud.hyperspaceCountdown === null && (
+        <div
+          data-testid="hud-gravity-warning"
+          className="fixed z-30 top-24 left-1/2 -translate-x-1/2 rounded-lg px-4 py-1.5 bg-[#090d16]/90 border border-fuchsia-400/75 font-mono-tech text-[11px] tracking-[0.16em] uppercase text-fuchsia-200 whitespace-nowrap"
+        >
+          GRAVITY WELL · {Math.round(hud.gravityPullPct * 100)}% PULL
+        </div>
+      )}
+
       {/* Solar Fuel Scooping Telemetry Banner */}
       {hud.isScoopingFuel && hud.hyperspaceCountdown === null && (
         <div
@@ -629,78 +656,111 @@ export const GameHud: React.FC<GameHudProps> = ({
 
       {/* Top-Left Compact Telemetry & Single-Row Flight Action Bar */}
       <div className="fixed z-30 top-4 left-4 flex flex-col gap-1.5 pointer-events-auto w-[360px] max-w-[calc(100vw-2rem)]">
-        <div className="rounded-lg flex items-center justify-between gap-2 px-3 py-2 bg-[#090d16]/82 border hud-panel">
-          <div>
-            <div className="font-mono-tech text-[10px] tracking-[0.16em] text-slate-400 uppercase">
-              System
-            </div>
-            <div
-              data-testid="hud-system-name"
-              className="font-mono-tech text-sm font-bold text-[var(--hud-accent-soft)]"
-            >
-              {hud.currentSystemName}
-            </div>
+        <div className="rounded-lg bg-[#090d16]/82 border hud-panel overflow-hidden">
+          <div className="flex items-center justify-between gap-2 px-3 py-1 border-b border-slate-700/55 bg-[#060a14]/70 font-mono-tech text-[10px] uppercase tracking-[0.14em]">
+            <span data-testid="hud-ship-name" className="text-slate-200 font-semibold truncate">
+              {hud.shipName}
+            </span>
+            <span className="text-slate-400 shrink-0 tabular-nums">
+              {hud.maxFuel.toFixed(1)} LY Drive
+            </span>
           </div>
-          <div className="h-7 w-px bg-slate-600/40" />
-          <div>
-            <div className="font-mono-tech text-[10px] tracking-[0.16em] text-slate-400 uppercase">
-              Credits
+          <div className="flex items-center justify-between gap-2 px-3 py-2">
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.16em] text-slate-400 uppercase">
+                System
+              </div>
+              <div
+                data-testid="hud-system-name"
+                className="font-mono-tech text-sm font-bold text-[var(--hud-accent-soft)]"
+              >
+                {hud.currentSystemName}
+              </div>
             </div>
-            <div
-              data-testid="hud-credits"
-              className="font-mono-tech text-sm font-bold text-amber-300"
-            >
-              {hud.credits.toFixed(1)} Cr
+            <div className="h-7 w-px bg-slate-600/40" />
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.16em] text-slate-400 uppercase">
+                Credits
+              </div>
+              <div
+                data-testid="hud-credits"
+                className="font-mono-tech text-sm font-bold text-amber-300 tabular-nums"
+              >
+                {hud.credits.toFixed(1)} Cr
+              </div>
             </div>
-          </div>
-          <div className="h-7 w-px bg-slate-600/40" />
-          <div>
-            <div className="font-mono-tech text-[10px] tracking-[0.16em] text-slate-400 uppercase">
-              Cargo
+            <div className="h-7 w-px bg-slate-600/40" />
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.16em] text-slate-400 uppercase">
+                Cargo
+              </div>
+              <div
+                data-testid="hud-cargo"
+                className="font-mono-tech text-sm font-bold text-slate-100 tabular-nums"
+              >
+                {hud.cargoUsed}/{hud.cargoCapacity}t
+              </div>
             </div>
-            <div data-testid="hud-cargo" className="font-mono-tech text-sm font-bold text-slate-100">
-              {hud.cargoUsed}/{hud.cargoCapacity}t
-            </div>
-          </div>
-          <div className="h-7 w-px bg-slate-600/40" />
-          <div>
-            <div className="font-mono-tech text-[10px] tracking-[0.16em] text-slate-400 uppercase">
-              Fuel
-            </div>
-            <div data-testid="hud-fuel" className="font-mono-tech text-sm font-bold text-emerald-300">
-              {hud.fuel.toFixed(1)} LY
+            <div className="h-7 w-px bg-slate-600/40" />
+            <div>
+              <div className="font-mono-tech text-[10px] tracking-[0.16em] text-slate-400 uppercase">
+                Fuel
+              </div>
+              <div
+                data-testid="hud-fuel"
+                className="font-mono-tech text-sm font-bold text-emerald-300 tabular-nums"
+              >
+                {hud.fuel.toFixed(1)} LY
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Security Rating & Pilot Combat Rank Strip */}
-        <div className="rounded-lg flex items-center justify-between gap-2 px-3 py-1 bg-[#090d16]/82 border border-slate-700/70 font-mono-tech text-[10px] uppercase tracking-wider">
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-400">SEC:</span>
-            <span
-              data-testid="hud-security-level"
-              className={`font-semibold ${
-                hud.currentSystemSecurity === 'High Security'
-                  ? 'text-emerald-300'
-                  : hud.currentSystemSecurity === 'Anarchy'
-                    ? 'text-rose-300'
-                    : 'text-amber-300'
-              }`}
-            >
-              {hud.currentSystemSecurity}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            {hud.activePirateCount > 0 && (
+        {/* Security Rating, Faction Territory & Pilot Combat Rank Strip */}
+        <div className="rounded-lg bg-[#090d16]/82 border border-slate-700/70 font-mono-tech text-[10px] uppercase tracking-wider overflow-hidden">
+          <div className="flex items-center justify-between gap-2 px-3 py-1">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-slate-400">SEC:</span>
               <span
-                data-testid="hud-hostile-alert"
-                className="rounded-sm px-1.5 py-0.5 bg-rose-500/20 border border-rose-400/60 text-rose-200 font-bold"
+                data-testid="hud-security-level"
+                className={`font-semibold whitespace-nowrap ${
+                  hud.currentSystemSecurity === 'High Security'
+                    ? 'text-emerald-300'
+                    : hud.currentSystemSecurity === 'Anarchy'
+                      ? 'text-rose-300'
+                      : 'text-amber-300'
+                }`}
               >
-                {hud.activePirateCount} HOSTILE
+                {hud.currentSystemSecurity}
               </span>
-            )}
-            <span data-testid="hud-combat-rank" className="text-[var(--hud-accent-soft)] font-semibold">
-              {hud.combatRank} ({hud.pirateKills})
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {hud.activePirateCount > 0 && (
+                <span
+                  data-testid="hud-hostile-alert"
+                  className="rounded-sm px-1.5 py-0.5 bg-rose-500/20 border border-rose-400/60 text-rose-200 font-bold"
+                >
+                  {hud.activePirateCount} HOSTILE
+                </span>
+              )}
+              <span data-testid="hud-combat-rank" className="text-[var(--hud-accent-soft)] font-semibold">
+                {hud.combatRank} ({hud.pirateKills})
+              </span>
+            </div>
+          </div>
+          <div className="flex items-center justify-between gap-2 px-3 py-1 border-t border-slate-700/55 bg-[#060a14]/70">
+            <span
+              data-testid="hud-system-faction"
+              className="font-semibold truncate"
+              style={{ color: getFactionSpec(hud.currentSystemFaction).badgeColorCss }}
+            >
+              {hud.currentSystemFaction}
+            </span>
+            <span
+              data-testid="hud-station-archetype"
+              className="text-slate-400 shrink-0 whitespace-nowrap"
+            >
+              {getStationArchetypeLabel(hud.currentStationArchetype)}
             </span>
           </div>
         </div>
@@ -785,6 +845,92 @@ export const GameHud: React.FC<GameHudProps> = ({
               : 'Jump'}
           </button>
         </div>
+
+        {/* Multi-Hop Route Progress Strip */}
+        {routeSummary && (
+          <div
+            data-testid="hud-route-progress"
+            className={`rounded-md px-2.5 py-1 border font-mono-tech text-[10px] flex items-center justify-between gap-2 tabular-nums ${
+              routeSummary.needsRefuelNext
+                ? 'bg-amber-500/12 border-amber-400/50 text-amber-200'
+                : 'bg-[#090d16]/82 border-emerald-400/40 text-emerald-200'
+            }`}
+          >
+            <span className="truncate">
+              Route → {routeSummary.destinationName}
+            </span>
+            <span className="shrink-0 font-semibold">
+              {routeSummary.needsRefuelNext
+                ? `▲ Refuel · ${routeSummary.remainingHops} hops`
+                : `${routeSummary.remainingHops} hops left`}
+            </span>
+          </div>
+        )}
+
+        {/* Compact Active Contracts Strip (only shown when pilot has active contracts) */}
+        {hud.activeContracts.length > 0 && (
+          <div
+            data-testid="hud-active-contracts"
+            className="rounded-lg px-2.5 py-1.5 bg-[#090d16]/82 border border-slate-700/75 space-y-1 font-mono-tech text-[10px]"
+          >
+            {hud.activeContracts.map((c) => {
+              const inTargetSys = c.targetSystemId === hud.currentSystemId;
+              const isReady =
+                c.status === 'ready' ||
+                (c.type !== 'bounty' && c.progress >= c.targetCount && inTargetSys);
+              return (
+                <div
+                  key={c.id}
+                  className="flex items-center justify-between gap-2 text-slate-200"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span
+                      className={`shrink-0 uppercase font-bold ${
+                        c.type === 'bounty'
+                          ? 'text-rose-300'
+                          : c.type === 'mining'
+                            ? 'text-amber-300'
+                            : c.type === 'survey'
+                              ? 'text-violet-300'
+                              : 'text-[var(--hud-accent-soft)]'
+                      }`}
+                    >
+                      [
+                      {c.type === 'haulage'
+                        ? 'HAUL'
+                        : c.type === 'bounty'
+                          ? 'HUNT'
+                          : c.type === 'survey'
+                            ? 'SURV'
+                            : 'MINE'}
+                      ]
+                    </span>
+                    <span className="truncate">{c.title}</span>
+                  </div>
+                  <span
+                    className={`shrink-0 font-bold ${
+                      isReady
+                        ? 'text-emerald-300'
+                        : inTargetSys
+                          ? 'text-amber-300'
+                          : 'text-slate-400'
+                    }`}
+                  >
+                    {isReady
+                      ? 'DOCK TO CLAIM'
+                      : c.type === 'haulage'
+                        ? `${c.progress}/${c.targetCount}t · ${c.targetSystemName}`
+                        : c.type === 'survey'
+                          ? `JUMP → ${c.targetSystemName}`
+                          : `${c.progress}/${c.targetCount} · ${
+                              inTargetSys ? 'IN SYS' : c.targetSystemName
+                            }`}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Top-Right Collapsible Target Info, Waypoint Selector & Docking Alignment Box */}
@@ -911,6 +1057,8 @@ export const GameHud: React.FC<GameHudProps> = ({
                   {hud.waypoints.map((wp) => {
                     const selected = wp.id === hud.lockedWaypointId;
                     const isPirate = wp.kind === 'pirate';
+                    const isOddity =
+                      wp.kind === 'comet' || wp.kind === 'nebula' || wp.kind === 'derelict';
                     return (
                       <button
                         key={wp.id}
@@ -925,16 +1073,24 @@ export const GameHud: React.FC<GameHudProps> = ({
                           selected
                             ? isPirate
                               ? 'bg-rose-500/25 border-rose-400/80 text-rose-100'
-                              : 'hud-btn-active font-semibold'
+                              : isOddity
+                                ? 'bg-cyan-500/20 border-cyan-300/75 text-cyan-100 font-semibold'
+                                : 'hud-btn-active font-semibold'
                             : isPirate
                               ? 'bg-rose-950/35 border-rose-500/40 text-rose-200 hover:border-rose-400'
-                              : 'bg-slate-900/50 border-transparent text-slate-300 hover:border-slate-600/70'
+                              : isOddity
+                                ? 'bg-cyan-950/30 border-cyan-500/35 text-cyan-200 hover:border-cyan-400'
+                                : 'bg-slate-900/50 border-transparent text-slate-300 hover:border-slate-600/70'
                         }`}
                       >
                         <span className="truncate">{wp.name.split('//')[0].trim()}</span>
                         <span
                           className={`shrink-0 ${
-                            isPirate ? 'text-rose-300' : 'text-[var(--hud-accent-soft)]'
+                            isPirate
+                              ? 'text-rose-300'
+                              : isOddity
+                                ? 'text-cyan-300'
+                                : 'text-[var(--hud-accent-soft)]'
                           }`}
                         >
                           {formatDistance(wp.distanceMeters)}
