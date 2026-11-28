@@ -23,9 +23,16 @@ import {
   getSecuritySpawnConfig,
 } from './combat';
 import { canJumpToSystem, MAX_JUMP_RANGE_LY } from './galaxy';
-import { getApproachCommsHail, getStationArchetypeLabel } from './factions';
+import { getApproachCommsHail, getFactionSpec, getStationArchetypeLabel } from './factions';
 import { detectSoftwareGl } from './LowPolyHelpers';
 import { ParticleField } from './ParticleField';
+import { PatrolManager } from './PatrolManager';
+import {
+  PATROL_DESTRUCTION_REP_PENALTY,
+  evaluateSecurityPatrolSpawn,
+  getFactionPatrolRoster,
+  getPatrolSpawnConfig,
+} from './patrols';
 import { PirateManager } from './PirateManager';
 import { PlanetSystem } from './PlanetSystem';
 import { computeBlackHoleGravityPull } from './phenomena';
@@ -79,6 +86,7 @@ export interface SpaceSimCallbacks {
     isPirateCargo: boolean
   ) => void;
   onPirateDestroyed: (pirateName: string, bountyCr: number, missionContractId?: string) => void;
+  onPatrolDestroyed?: (patrolName: string, faction: FactionName) => void;
   onEscapePodEjected: () => void;
   onPhaseChange: (phase: GamePhase) => void;
   onToggleStarMap: () => void;
@@ -98,6 +106,7 @@ export class SpaceSimEngine {
   private readonly ship: ShipController;
   private readonly asteroids: AsteroidField;
   private readonly pirates: PirateManager;
+  private readonly patrols: PatrolManager;
   private readonly oddities: SpaceOddityManager;
   private readonly particles: ParticleField;
   private readonly radar = new RadarHUD();
@@ -133,6 +142,7 @@ export class SpaceSimEngine {
   private pirateKills = 0;
   private pirateSpawnTimer = 5.0;
   private pirateCooldownTimer = 0;
+  private patrolSpawnTimer = 8.0;
   private activeContracts: Contract[] = [];
   private factionReputation: Partial<Record<FactionName, number>> = {};
   private spawnedBountyContractIds = new Set<string>();
@@ -226,6 +236,9 @@ export class SpaceSimEngine {
     this.pirates = new PirateManager();
     this.scene.add(this.pirates.group);
 
+    this.patrols = new PatrolManager();
+    this.scene.add(this.patrols.group);
+
     this.oddities = new SpaceOddityManager(this.systemLayout.anomaly);
     this.scene.add(this.oddities.group);
 
@@ -271,8 +284,13 @@ export class SpaceSimEngine {
       this.oddities.derelictSalvagePending = false;
     }
     this.pirates.reset();
+    this.patrols.reset();
     this.pirateCooldownTimer = 0;
     this.pirateSpawnTimer = getSecuritySpawnConfig(system.securityLevel).checkIntervalSec;
+    this.patrolSpawnTimer = Math.min(
+      10,
+      getPatrolSpawnConfig(system.securityLevel).checkIntervalSec * 0.55
+    );
     this.spawnedBountyContractIds.clear();
     this.gravityPullPct = 0;
     this.gravityWarningCooldown = 0;
@@ -550,6 +568,7 @@ export class SpaceSimEngine {
     kind: TargetInfo['kind'];
     wpKind: NavWaypointSummary['kind'];
     subtitle: string;
+    faction?: FactionName;
     pos: { x: number; y: number; z: number };
   }> {
     const bay = this.station.getDockingBayWorldTransform();
@@ -559,6 +578,7 @@ export class SpaceSimEngine {
       kind: TargetInfo['kind'];
       wpKind: NavWaypointSummary['kind'];
       subtitle: string;
+      faction?: FactionName;
       pos: { x: number; y: number; z: number };
     }> = [
       {
@@ -581,6 +601,18 @@ export class SpaceSimEngine {
           ? `Contract Target · ${p.bountyCr} Cr`
           : `Hostile Raider · ${p.bountyCr} Cr`,
         pos: p.position,
+      });
+    }
+    for (const pat of this.patrols.patrols) {
+      if (pat.destroyed) continue;
+      list.push({
+        id: pat.id,
+        name: pat.name,
+        kind: 'patrol',
+        wpKind: 'patrol',
+        subtitle: `${getFactionSpec(pat.faction).shortName} · ${getFactionPatrolRoster(pat.faction).roleLabel}`,
+        faction: pat.faction,
+        pos: pat.position,
       });
     }
     for (const p of this.systemLayout.planets) {
@@ -664,7 +696,11 @@ export class SpaceSimEngine {
     this.lockedWaypointId = next.id;
     this.audio.playUiBlip('select');
     this.setAlert(
-      next.kind === 'pirate' ? `HOSTILE LOCK → ${next.name.toUpperCase()}` : `NAV LOCK → ${next.name}`,
+      next.kind === 'pirate'
+        ? `HOSTILE LOCK → ${next.name.toUpperCase()}`
+        : next.kind === 'patrol' && next.faction
+          ? `PATROL LOCK → ${next.name.toUpperCase()} (${getFactionSpec(next.faction).shortName.toUpperCase()})`
+          : `NAV LOCK → ${next.name}`,
       1.8
     );
     this.emitHudSnapshot();
@@ -820,6 +856,7 @@ export class SpaceSimEngine {
     this.spawnedBountyContractIds.clear();
     this.isScoopingFuel = false;
     this.pirates.reset();
+    this.patrols.reset();
     this.ship.setShipClass(DEFAULT_SHIP_ID);
     this.ship.reset();
     this.ship.applyUpgrades(this.upgrades);
@@ -855,6 +892,7 @@ export class SpaceSimEngine {
     this.keysHeld.clear();
     this.resetMouseFlightInput();
     this.pirates.reset();
+    this.patrols.reset();
     this.ship.velocity.set(0, 0, 0);
     this.ship.throttle = 0;
     this.audio.updateThruster(0, false, 0);
@@ -1322,10 +1360,12 @@ export class SpaceSimEngine {
       this.asteroids.update(dt);
       this.updateContractBountySpawns();
       this.updateSecurityPirateSpawns(dt);
+      this.updateSecurityPatrolSpawns(dt);
       const prevActivePirates = this.pirates.getActiveCount();
       this.pirates.update(dt, this.ship.position, this.ship.velocity, () => {
         this.audio.playEnemyLaser();
       });
+      this.patrols.update(dt, this.ship.position);
       if (
         prevActivePirates > 0 &&
         this.pirates.getActiveCount() === 0 &&
@@ -1603,6 +1643,33 @@ export class SpaceSimEngine {
     this.setAlert(`INTERDICTION — ${pirate.name.toUpperCase()} INBOUND`, 3.0);
   }
 
+  private updateSecurityPatrolSpawns(dt: number): void {
+    if (this.isDocked || this.hyperspaceCountdown !== null || this.autoDockActive) return;
+    this.patrolSpawnTimer -= dt;
+    if (this.patrolSpawnTimer > 0) return;
+
+    const cfg = getPatrolSpawnConfig(this.currentSystem.securityLevel);
+    this.patrolSpawnTimer = cfg.checkIntervalSec;
+
+    const evalRes = evaluateSecurityPatrolSpawn({
+      securityLevel: this.currentSystem.securityLevel,
+      activePatrolCount: this.patrols.getActiveCount(),
+      stationDistanceMeters: this.ship.position.distanceTo(this.station.group.position),
+      randomRoll: Math.random(),
+      formationRoll: Math.random(),
+    });
+    if (!evalRes.shouldSpawn || evalRes.formationSize <= 0) return;
+
+    this.ship.getForward(_fwd);
+    this.patrols.spawnPatrolWing(
+      this.ship.position,
+      _fwd,
+      this.currentSystem.faction,
+      evalRes.formationSize,
+      Math.random()
+    );
+  }
+
   private checkLaserHits(): void {
     for (const bolt of this.ship.laserPool) {
       if (!bolt.active) continue;
@@ -1650,6 +1717,41 @@ export class SpaceSimEngine {
             this.audio.playImpact(false);
             const sparkColor = res.shieldHit ? 0x38bdf8 : 0xfbbf24;
             this.particles.spawnBurst(bolt.pos, 10, 52, sparkColor, 0.78);
+          }
+          break;
+        }
+      }
+      if (consumed) continue;
+
+      for (const patrol of this.patrols.patrols) {
+        if (patrol.destroyed) continue;
+        const distPatrol = bolt.pos.distanceTo(patrol.position);
+        if (distPatrol <= patrol.collisionRadius + 5.0) {
+          bolt.active = false;
+          bolt.mesh.visible = false;
+          consumed = true;
+          const pRes = this.patrols.damagePatrol(patrol, this.ship.getLaserDamage());
+          if (pRes.destroyed) {
+            this.hitstopTimer = 0.05;
+            this.trauma = Math.min(1, this.trauma + 0.48);
+            this.audio.playExplosion();
+            this.particles.spawnBurst(patrol.position, 26, 80, 0x38bdf8, 2.0);
+            if (this.lockedWaypointId === patrol.id) {
+              this.lockedWaypointId = 'station-bay';
+            }
+            this.callbacks.onPatrolDestroyed?.(patrol.name, patrol.faction);
+            this.setAlert(
+              `PATROL DESTROYED — -${PATROL_DESTRUCTION_REP_PENALTY} ${getFactionSpec(patrol.faction).shortName.toUpperCase()} STANDING`,
+              3.4
+            );
+          } else {
+            this.audio.playImpact(false);
+            const sparkColor = pRes.shieldHit ? 0x38bdf8 : 0xfbbf24;
+            this.particles.spawnBurst(bolt.pos, 10, 50, sparkColor, 0.78);
+            this.setAlert(
+              `WARNING: CEASE FIRE ON ${getFactionSpec(patrol.faction).shortName.toUpperCase()} PATROL!`,
+              2.4
+            );
           }
           break;
         }
@@ -1937,6 +2039,7 @@ export class SpaceSimEngine {
     this.hullCriticalAnnounced = false;
     this.wasCruiseActive = false;
     this.pirates.reset();
+    this.patrols.reset();
     this.ship.restoreFullIntegrity();
     this.isDocked = true;
     this.audio.updateThruster(0, false, 0);
@@ -2152,6 +2255,25 @@ export class SpaceSimEngine {
       }
     }
 
+    for (const pat of this.patrols.patrols) {
+      if (pat.destroyed) continue;
+      _toTarget.copy(pat.position).sub(this.ship.position);
+      const dist = _toTarget.length();
+      if (dist <= 3800) {
+        blips.push(
+          projectToRadarBlip({
+            id: pat.id,
+            kind: 'patrol',
+            worldOffset: _toTarget,
+            shipRight: _right,
+            shipUp: _up,
+            shipForward: _fwd,
+            radarRange: 3000,
+          })
+        );
+      }
+    }
+
     // Build Waypoint list & lock onto active waypoint
     const waypointSpecs = this.getWaypointOrder();
     const waypoints: NavWaypointSummary[] = waypointSpecs.map((wp) => {
@@ -2228,6 +2350,15 @@ export class SpaceSimEngine {
             _proj.z <= 1 && Math.abs(_proj.x) <= 0.96 && Math.abs(_proj.y) <= 0.94;
           target.leadScreenX = (_proj.x * 0.5 + 0.5) * 100;
           target.leadScreenY = (-_proj.y * 0.5 + 0.5) * 100;
+        }
+      } else if (activeSpec.kind === 'patrol') {
+        const lockedPatrol = this.patrols.patrols.find(
+          (pat) => pat.id === activeSpec.id && !pat.destroyed
+        );
+        if (lockedPatrol) {
+          target.faction = lockedPatrol.faction;
+          target.hullPct = Math.round((lockedPatrol.hull / lockedPatrol.maxHull) * 100);
+          target.shieldPct = Math.round((lockedPatrol.shield / lockedPatrol.maxShield) * 100);
         }
       }
     }
@@ -2310,6 +2441,7 @@ export class SpaceSimEngine {
       pirateKills: this.pirateKills,
       combatRank: getCombatRankProgress(this.pirateKills).rank,
       activePirateCount: this.pirates.getActiveCount(),
+      activePatrolCount: this.patrols.getActiveCount(),
       hostileMarkers,
       distanceFlownKm: this.ship.distanceFlownKm,
       invertPitch: this.ship.invertPitch,

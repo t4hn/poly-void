@@ -62,13 +62,21 @@ export function deriveSystemSecurityLevel(
     return 'High Security';
   }
   if (
-    economy === 'Mining' ||
-    economy === 'Poor Industrial' ||
-    (economy === 'Poor Agricultural' && techLevel <= 3)
+    (economy === 'Rich Industrial' && techLevel >= 5) ||
+    (economy === 'Rich Agricultural' && techLevel >= 5)
   ) {
-    return 'Anarchy';
+    return 'Medium Security';
   }
-  return 'Medium Security';
+  if (
+    (economy === 'Poor Agricultural' && techLevel >= 4) ||
+    (economy === 'Rich Agricultural' && techLevel <= 4) ||
+    (economy === 'Rich Industrial' && techLevel <= 4) ||
+    (economy === 'Poor Industrial' && techLevel >= 6) ||
+    (economy === 'Mining' && techLevel >= 8)
+  ) {
+    return 'Low Security';
+  }
+  return 'Anarchy';
 }
 
 export interface PirateSpawnRateConfig {
@@ -97,6 +105,14 @@ export function getSecuritySpawnConfig(securityLevel: SecurityLevel): PirateSpaw
       checkIntervalSec: 9.5,
       spawnProbabilityPerCheck: 0.28,
       cruiseMultiplier: 1.65,
+    };
+  }
+  if (securityLevel === 'Low Security') {
+    return {
+      maxActivePirates: 1,
+      checkIntervalSec: 8.0,
+      spawnProbabilityPerCheck: 0.44,
+      cruiseMultiplier: 1.55,
     };
   }
   // Anarchy / Lawless systems

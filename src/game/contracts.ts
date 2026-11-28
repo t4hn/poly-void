@@ -389,7 +389,10 @@ export function generateBulletinBoard(
 
   // 3. Faction-Flavored Bounty Warrant
   const hostileNeighbors = reachable.filter(
-    (e) => e.system.securityLevel === 'Anarchy' || e.system.securityLevel === 'Medium Security'
+    (e) =>
+      e.system.securityLevel === 'Anarchy' ||
+      e.system.securityLevel === 'Low Security' ||
+      e.system.securityLevel === 'Medium Security'
   );
   const fallbackHostile =
     hostileNeighbors.length > 0
@@ -398,7 +401,9 @@ export function generateBulletinBoard(
           .filter(
             (s) =>
               s.id !== currentSystem.id &&
-              (s.securityLevel === 'Anarchy' || s.securityLevel === 'Medium Security')
+              (s.securityLevel === 'Anarchy' ||
+                s.securityLevel === 'Low Security' ||
+                s.securityLevel === 'Medium Security')
           )
           .map((s) => ({
             system: s,

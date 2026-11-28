@@ -144,6 +144,14 @@ import {
   computeSectorTerritoryLayout,
   DEFAULT_TERRITORY_BOUNDS,
 } from './territoryMap';
+import {
+  PATROL_DESTRUCTION_REP_PENALTY,
+  buildPatrolVesselName,
+  evaluateSecurityPatrolSpawn,
+  getFactionPatrolRoster,
+  getPatrolSpawnConfig,
+  getPatrolWingOffset,
+} from './patrols';
 import type { TradingState } from './types';
 
 test('throttle clamps cleanly between reverse limit and 100%', () => {
@@ -1925,6 +1933,148 @@ test('Tier 3-4 standing unlocks contract payout bonuses and shipyard/outfitting 
   assert.equal(shipBuy.rebateSaved, 78);
   assert.equal(shipBuy.state.credits, 3);
 });
+
+test('sector derives all 4 security levels including Low Security and scales patrol spawn rates accordingly', () => {
+  assert.equal(deriveSystemSecurityLevel('Poor Agricultural', 4), 'Low Security');
+  assert.equal(deriveSystemSecurityLevel('Poor Industrial', 7), 'Low Security');
+  assert.equal(deriveSystemSecurityLevel('Mining', 8), 'Low Security');
+  assert.equal(deriveSystemSecurityLevel('Poor Agricultural', 2), 'Anarchy');
+
+  const sector = generateGalaxySector(1984);
+  const securityCounts = new Map<string, number>();
+  for (const s of sector) {
+    securityCounts.set(s.securityLevel, (securityCounts.get(s.securityLevel) ?? 0) + 1);
+  }
+  for (const tier of ['High Security', 'Medium Security', 'Low Security', 'Anarchy']) {
+    assert.ok((securityCounts.get(tier) ?? 0) >= 4, `Expected multiple ${tier} systems`);
+  }
+
+  const highCfg = getPatrolSpawnConfig('High Security');
+  const medCfg = getPatrolSpawnConfig('Medium Security');
+  const lowCfg = getPatrolSpawnConfig('Low Security');
+  const anarchyCfg = getPatrolSpawnConfig('Anarchy');
+
+  assert.equal(highCfg.minFormationSize, 2);
+  assert.equal(highCfg.maxFormationSize, 3);
+  assert.equal(medCfg.minFormationSize, 1);
+  assert.equal(medCfg.maxFormationSize, 2);
+  assert.equal(lowCfg.minFormationSize, 1);
+  assert.equal(lowCfg.maxFormationSize, 1);
+  assert.equal(anarchyCfg.maxActivePatrols, 0);
+  assert.equal(anarchyCfg.spawnProbabilityPerCheck, 0);
+
+  assert.ok(highCfg.spawnProbabilityPerCheck > medCfg.spawnProbabilityPerCheck);
+  assert.ok(medCfg.spawnProbabilityPerCheck > lowCfg.spawnProbabilityPerCheck);
+
+  // High Security spawns 2-3 ship formations
+  const highMin = evaluateSecurityPatrolSpawn({
+    securityLevel: 'High Security',
+    activePatrolCount: 0,
+    stationDistanceMeters: 3000,
+    randomRoll: 0.1,
+    formationRoll: 0.0,
+  });
+  const highMax = evaluateSecurityPatrolSpawn({
+    securityLevel: 'High Security',
+    activePatrolCount: 0,
+    stationDistanceMeters: 3000,
+    randomRoll: 0.1,
+    formationRoll: 0.99,
+  });
+  assert.equal(highMin.shouldSpawn, true);
+  assert.equal(highMin.formationSize, 2);
+  assert.equal(highMax.shouldSpawn, true);
+  assert.equal(highMax.formationSize, 3);
+
+  // Medium Security spawns 1-2 ship formations
+  const medMax = evaluateSecurityPatrolSpawn({
+    securityLevel: 'Medium Security',
+    activePatrolCount: 0,
+    stationDistanceMeters: 3000,
+    randomRoll: 0.1,
+    formationRoll: 0.99,
+  });
+  assert.equal(medMax.shouldSpawn, true);
+  assert.equal(medMax.formationSize, 2);
+
+  // Low Security is very rare and spawns single vessels
+  const lowMiss = evaluateSecurityPatrolSpawn({
+    securityLevel: 'Low Security',
+    activePatrolCount: 0,
+    stationDistanceMeters: 3000,
+    randomRoll: 0.25,
+    formationRoll: 0.99,
+  });
+  const lowHit = evaluateSecurityPatrolSpawn({
+    securityLevel: 'Low Security',
+    activePatrolCount: 0,
+    stationDistanceMeters: 3000,
+    randomRoll: 0.05,
+    formationRoll: 0.99,
+  });
+  assert.equal(lowMiss.shouldSpawn, false);
+  assert.equal(lowHit.shouldSpawn, true);
+  assert.equal(lowHit.formationSize, 1);
+
+  // Anarchy and immediate docking bay (< 900m) never spawn patrols
+  assert.equal(
+    evaluateSecurityPatrolSpawn({
+      securityLevel: 'Anarchy',
+      activePatrolCount: 0,
+      stationDistanceMeters: 5000,
+      randomRoll: 0,
+      formationRoll: 0,
+    }).shouldSpawn,
+    false
+  );
+  assert.equal(
+    evaluateSecurityPatrolSpawn({
+      securityLevel: 'High Security',
+      activePatrolCount: 0,
+      stationDistanceMeters: 500,
+      randomRoll: 0,
+      formationRoll: 0,
+    }).shouldSpawn,
+    false
+  );
+});
+
+test('faction security patrols generate canonical faction names, V-wing offsets, and standing penalties on destruction', () => {
+  const seenNames = new Set<string>();
+  for (const faction of CANONICAL_FACTIONS) {
+    const roster = getFactionPatrolRoster(faction);
+    assert.ok(roster.callsignPrefix.length >= 3);
+    assert.ok(roster.vesselNames.length >= 4);
+    const wingName = buildPatrolVesselName(faction, 1, 0, 3);
+    assert.ok(wingName.includes(roster.callsignPrefix));
+    assert.ok(!seenNames.has(wingName));
+    seenNames.add(wingName);
+  }
+
+  // Wing offsets form staggered V-wing behind leader (0,0,0)
+  const leadOff = getPatrolWingOffset(0);
+  const portOff = getPatrolWingOffset(1);
+  const stbdOff = getPatrolWingOffset(2);
+  assert.deepEqual(leadOff, { x: 0, y: 0, z: 0 });
+  assert.ok(portOff.x < 0 && stbdOff.x > 0);
+  assert.ok(portOff.z > 0 && stbdOff.z > 0);
+
+  // Destroying a patrol deducts reputation and clamps cleanly at 0
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+  let state = createInitialTradingState(lave);
+  state = grantFactionReputation(state, lave.faction, 80).state; // Tier 2 (Chartered Courier)
+  assert.equal(getFactionStanding(lave.faction, state.factionReputation?.[lave.faction]).tierIndex, 2);
+
+  const penalized = grantFactionReputation(state, lave.faction, -PATROL_DESTRUCTION_REP_PENALTY);
+  assert.equal(penalized.newStanding.reputation, 80 - PATROL_DESTRUCTION_REP_PENALTY);
+  assert.equal(penalized.newStanding.tierIndex, 1); // Demoted to Tier 1
+
+  const clampedZero = grantFactionReputation(penalized.state, lave.faction, -500);
+  assert.equal(clampedZero.newStanding.reputation, 0);
+  assert.equal(clampedZero.newStanding.tierIndex, 0);
+});
+
 
 
 

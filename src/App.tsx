@@ -28,6 +28,7 @@ import {
   planMultiHopRoute,
 } from './game/galaxy';
 import { getFactionStanding } from './game/factions';
+import { PATROL_DESTRUCTION_REP_PENALTY } from './game/patrols';
 import { markSystemDiscovered } from './game/phenomena';
 import {
   clearSavedGame,
@@ -122,6 +123,7 @@ function createInitialHud(
     pirateKills: initialTrading.pirateKills,
     combatRank: getCombatRankProgress(initialTrading.pirateKills).rank,
     activePirateCount: 0,
+    activePatrolCount: 0,
     hostileMarkers: [],
     distanceFlownKm: 0,
     invertPitch: initialSettings.invertPitch,
@@ -450,6 +452,19 @@ export default function App() {
           engineRef.current?.audio.playBountyChime(
             res.promoted || contractCompleted || standingPromoted
           );
+          syncEngineTrading(nextState);
+          persistSave(nextState);
+          return nextState;
+        });
+      },
+      onPatrolDestroyed: (_patrolName, faction) => {
+        setTrading((prev) => {
+          const penaltyRes = grantFactionReputation(
+            prev,
+            faction,
+            -PATROL_DESTRUCTION_REP_PENALTY
+          );
+          const nextState = penaltyRes.state;
           syncEngineTrading(nextState);
           persistSave(nextState);
           return nextState;

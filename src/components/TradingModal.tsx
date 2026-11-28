@@ -292,9 +292,11 @@ export const TradingModal: React.FC<TradingModalProps> = ({
                   className={
                     systemSecurity === 'High Security'
                       ? 'text-emerald-300'
-                      : systemSecurity === 'Anarchy'
-                        ? 'text-rose-300'
-                        : 'text-sky-300'
+                      : systemSecurity === 'Medium Security'
+                        ? 'text-sky-300'
+                        : systemSecurity === 'Low Security'
+                          ? 'text-orange-400'
+                          : 'text-rose-300'
                   }
                 >
                   {systemSecurity}
@@ -1217,9 +1219,11 @@ export const TradingModal: React.FC<TradingModalProps> = ({
                       className={`font-semibold ${
                         systemSecurity === 'High Security'
                           ? 'text-emerald-300'
-                          : systemSecurity === 'Anarchy'
-                            ? 'text-rose-300'
-                            : 'text-amber-300'
+                          : systemSecurity === 'Medium Security'
+                            ? 'text-amber-300'
+                            : systemSecurity === 'Low Security'
+                              ? 'text-orange-400'
+                              : 'text-rose-300'
                       }`}
                     >
                       {systemSecurity}

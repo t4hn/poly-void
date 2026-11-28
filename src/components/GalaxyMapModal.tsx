@@ -851,9 +851,11 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                     className={`font-semibold text-right ${
                       inspected.securityLevel === 'High Security'
                         ? 'text-emerald-300'
-                        : inspected.securityLevel === 'Anarchy'
-                          ? 'text-rose-300'
-                          : 'text-amber-300'
+                        : inspected.securityLevel === 'Medium Security'
+                          ? 'text-amber-300'
+                          : inspected.securityLevel === 'Low Security'
+                            ? 'text-orange-400'
+                            : 'text-rose-300'
                     }`}
                   >
                     {inspected.securityLevel}
@@ -1325,9 +1327,11 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                               className={
                                 system.securityLevel === 'High Security'
                                   ? 'text-emerald-300'
-                                  : system.securityLevel === 'Anarchy'
-                                    ? 'text-rose-300'
-                                    : 'text-amber-300'
+                                  : system.securityLevel === 'Medium Security'
+                                    ? 'text-amber-300'
+                                    : system.securityLevel === 'Low Security'
+                                      ? 'text-orange-400'
+                                      : 'text-rose-300'
                               }
                             >
                               {system.securityLevel}

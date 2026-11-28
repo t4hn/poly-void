@@ -130,6 +130,9 @@ export class RadarHUD {
       } else if (blip.kind === 'star') {
         color = '#fde047';
         size = 4.6;
+      } else if (blip.kind === 'patrol') {
+        color = '#38bdf8';
+        size = 4.4;
       } else if (blip.kind === 'pirate') {
         color = '#f87171';
         size = 4.6;
@@ -206,6 +209,18 @@ export class RadarHUD {
         ctx.arc(baseX, tipY, size, 0, Math.PI * 2);
         ctx.fillStyle = color;
         ctx.fill();
+      } else if (blip.kind === 'patrol') {
+        ctx.beginPath();
+        ctx.moveTo(baseX, tipY - size);
+        ctx.lineTo(baseX + size * 0.9, tipY + size * 0.7);
+        ctx.lineTo(baseX, tipY + size * 0.15);
+        ctx.lineTo(baseX - size * 0.9, tipY + size * 0.7);
+        ctx.closePath();
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = '#e0f2fe';
+        ctx.lineWidth = 1;
+        ctx.stroke();
       } else if (blip.kind === 'pirate') {
         ctx.beginPath();
         ctx.moveTo(baseX, tipY - size);

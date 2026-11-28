@@ -4,7 +4,7 @@ export type CameraMode = 'cockpit' | 'chase';
 
 export type HudThemeId = 'cobalt' | 'amber' | 'emerald' | 'crimson' | 'violet';
 
-export type SecurityLevel = 'High Security' | 'Medium Security' | 'Anarchy';
+export type SecurityLevel = 'High Security' | 'Medium Security' | 'Low Security' | 'Anarchy';
 
 export type CombatRank =
   | 'Harmless'
@@ -26,6 +26,7 @@ export type TargetKind =
   | 'asteroid'
   | 'canister'
   | 'shuttle'
+  | 'patrol'
   | 'pirate'
   | 'comet'
   | 'nebula'
@@ -132,7 +133,7 @@ export interface Vec3Like {
 export interface NavWaypointSummary {
   id: string;
   name: string;
-  kind: 'station' | 'planet' | 'star' | 'asteroid_belt' | 'pirate' | 'comet' | 'nebula' | 'derelict';
+  kind: 'station' | 'planet' | 'star' | 'asteroid_belt' | 'patrol' | 'pirate' | 'comet' | 'nebula' | 'derelict';
   distanceMeters: number;
   subtitle: string;
 }
@@ -166,6 +167,7 @@ export interface TargetInfo {
   hullPct?: number;
   shieldPct?: number;
   bountyCr?: number;
+  faction?: FactionName;
   leadScreenX?: number;
   leadScreenY?: number;
   leadOnScreen?: boolean;
@@ -236,6 +238,7 @@ export interface HudSnapshot {
   pirateKills: number;
   combatRank: CombatRank;
   activePirateCount: number;
+  activePatrolCount: number;
   hostileMarkers: ScreenHostileMarker[];
   distanceFlownKm: number;
   invertPitch: boolean;
