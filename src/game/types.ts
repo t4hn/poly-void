@@ -27,6 +27,8 @@ export type TargetKind =
   | 'canister'
   | 'shuttle'
   | 'patrol'
+  | 'commercial'
+  | 'unknown'
   | 'pirate'
   | 'comet'
   | 'nebula'
@@ -133,7 +135,18 @@ export interface Vec3Like {
 export interface NavWaypointSummary {
   id: string;
   name: string;
-  kind: 'station' | 'planet' | 'star' | 'asteroid_belt' | 'patrol' | 'pirate' | 'comet' | 'nebula' | 'derelict';
+  kind:
+    | 'station'
+    | 'planet'
+    | 'star'
+    | 'asteroid_belt'
+    | 'patrol'
+    | 'commercial'
+    | 'unknown'
+    | 'pirate'
+    | 'comet'
+    | 'nebula'
+    | 'derelict';
   distanceMeters: number;
   subtitle: string;
 }
@@ -168,6 +181,8 @@ export interface TargetInfo {
   shieldPct?: number;
   bountyCr?: number;
   faction?: FactionName;
+  classification?: string;
+  flightPhase?: 'Transit' | 'Arrival' | 'Departure';
   leadScreenX?: number;
   leadScreenY?: number;
   leadOnScreen?: boolean;
@@ -239,6 +254,7 @@ export interface HudSnapshot {
   combatRank: CombatRank;
   activePirateCount: number;
   activePatrolCount: number;
+  activeCommercialCount: number;
   hostileMarkers: ScreenHostileMarker[];
   distanceFlownKm: number;
   invertPitch: boolean;

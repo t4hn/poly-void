@@ -152,7 +152,27 @@ import {
   getPatrolSpawnConfig,
   getPatrolWingOffset,
 } from './patrols';
-import type { TradingState } from './types';
+import {
+  COMMERCIAL_DESTRUCTION_REP_PENALTY,
+  buildCommercialVesselIdentity,
+  evaluateCommercialSpawn,
+  formatCommercialBehaviorLabel,
+  getCommercialRadarClassificationLabel,
+  getCommercialRadarKind,
+  getCommercialSpawnConfig,
+  getFactionCommercialRoster,
+  pickCommercialPoiDestination,
+  selectCommercialPoiDestinations,
+} from './commercial';
+import {
+  NEXUS_SECTIONS,
+  selectNexusCargoManifest,
+  selectNexusDatabase,
+  selectNexusNavigationIntel,
+  selectNexusOverview,
+  selectNexusShipDetails,
+} from './nexus';
+import type { HudSnapshot, TradingState } from './types';
 
 test('throttle clamps cleanly between reverse limit and 100%', () => {
   assert.equal(clampThrottle(1.4), THROTTLE_MAX);
@@ -2074,6 +2094,268 @@ test('faction security patrols generate canonical faction names, V-wing offsets,
   assert.equal(clampedZero.newStanding.reputation, 0);
   assert.equal(clampedZero.newStanding.tierIndex, 0);
 });
+
+test('commercial traffic spawns everywhere including Anarchy, distinguishes Veil as Unknown Vessel, and assigns faction identities', () => {
+  // Rich hubs vs Anarchy both allow commercial spawning, with higher frequency in rich hubs
+  const richCfg = getCommercialSpawnConfig('Rich Industrial', 'High Security');
+  const anarchyCfg = getCommercialSpawnConfig('Poor Industrial', 'Anarchy');
+  assert.ok(richCfg.spawnProbabilityPerCheck > anarchyCfg.spawnProbabilityPerCheck);
+  assert.ok(anarchyCfg.spawnProbabilityPerCheck > 0);
+  assert.ok(anarchyCfg.maxActiveCommercial >= 1);
+
+  assert.equal(
+    evaluateCommercialSpawn({
+      economy: 'Poor Industrial',
+      securityLevel: 'Anarchy',
+      activeCommercialCount: 0,
+      stationDistanceMeters: 2500,
+      randomRoll: 0.1,
+    }).shouldSpawn,
+    true
+  );
+
+  // Station bay mouth (< 700m) and max active capacity block excess spawns
+  assert.equal(
+    evaluateCommercialSpawn({
+      economy: 'Rich Industrial',
+      securityLevel: 'High Security',
+      activeCommercialCount: 0,
+      stationDistanceMeters: 400,
+      randomRoll: 0.0,
+    }).shouldSpawn,
+    false
+  );
+  assert.equal(
+    evaluateCommercialSpawn({
+      economy: 'Rich Industrial',
+      securityLevel: 'High Security',
+      activeCommercialCount: richCfg.maxActiveCommercial,
+      stationDistanceMeters: 4000,
+      randomRoll: 0.0,
+    }).shouldSpawn,
+    false
+  );
+
+  // All 7 canonical factions have distinct rosters; The Veil specifically uses 'unknown' radar classification
+  for (const faction of CANONICAL_FACTIONS) {
+    const roster = getFactionCommercialRoster(faction);
+    assert.ok(roster.classifications.length >= 2);
+    assert.ok(roster.vesselNames.length >= 4);
+    assert.ok(roster.cargoPool.length >= 3);
+    const id = buildCommercialVesselIdentity(faction, 3, 0.25);
+    assert.ok(id.name.includes(roster.callsignPrefix));
+    if (faction === 'The Veil') {
+      assert.equal(getCommercialRadarKind(faction), 'unknown');
+      assert.equal(id.radarKind, 'unknown');
+      assert.equal(getCommercialRadarClassificationLabel(id.radarKind), 'Unknown Vessel');
+    } else {
+      assert.equal(getCommercialRadarKind(faction), 'commercial');
+      assert.equal(id.radarKind, 'commercial');
+      assert.equal(getCommercialRadarClassificationLabel(id.radarKind), 'Commercial Vessel');
+    }
+  }
+
+  // POI selection resolves real system landmarks cleanly
+  const sector = generateGalaxySector(1984);
+  const layout = generateSystemLayout(sector[0]);
+  const pois = selectCommercialPoiDestinations(layout);
+  assert.ok(pois.length >= 2);
+  assert.equal(pois[0].id, 'station');
+  const picked = pickCommercialPoiDestination(layout, 0.45);
+  assert.ok(picked.standoffRadius > 0);
+
+  assert.equal(formatCommercialBehaviorLabel('transit'), 'Transit');
+  assert.equal(formatCommercialBehaviorLabel('arrival'), 'Arrival');
+  assert.equal(formatCommercialBehaviorLabel('departure'), 'Departure');
+
+  // Destroying a commercial vessel incurs reputation penalty cleanly
+  let state = createInitialTradingState(sector[0]);
+  state = grantFactionReputation(state, sector[0].faction, 60).state;
+  const afterDestroy = grantFactionReputation(
+    state,
+    sector[0].faction,
+    -COMMERCIAL_DESTRUCTION_REP_PENALTY
+  );
+  assert.equal(afterDestroy.newStanding.reputation, 60 - COMMERCIAL_DESTRUCTION_REP_PENALTY);
+});
+
+test('NEXUS 1.0 selectors expose live ship, cargo, navigation, and masked 64-system database without fabricated data', () => {
+  assert.deepEqual(
+    NEXUS_SECTIONS.map((s) => s.id),
+    ['overview', 'ship', 'cargo', 'navigation', 'database']
+  );
+
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+  let trading = createInitialTradingState(lave);
+  trading = buyCommodity(trading, 'food', 4).state;
+  trading = collectSalvageOre(trading, 'palladium', 2, 0).state;
+  trading = purchaseFuelScoop(
+    { ...trading, credits: 500 },
+    0
+  ).state;
+
+  const mockHud: HudSnapshot = {
+    phase: 'playing',
+    isDocked: false,
+    speedMps: 145,
+    maxSpeedMps: 240,
+    throttle: 0.6,
+    cruiseActive: false,
+    canEngageCruise: true,
+    massLockBodyName: null,
+    hull: 88,
+    maxHull: 100,
+    shield: 75,
+    maxShield: 100,
+    weaponHeat: 0.25,
+    credits: trading.credits,
+    cargoUsed: getCargoUsed(trading.cargo),
+    cargoCapacity: trading.cargoCapacity,
+    fuel: trading.fuel,
+    maxFuel: trading.maxFuel,
+    currentSystemId: lave.id,
+    currentSystemName: lave.name,
+    currentSystemEconomy: lave.economy,
+    currentSystemSecurity: lave.securityLevel,
+    currentSystemFaction: lave.faction,
+    currentStationArchetype: lave.stationArchetype,
+    currentStationName: lave.stationName,
+    currentStellarClass: lave.stellarClass,
+    currentAnomalyType: lave.anomalyType,
+    currentAnomalyName: lave.anomalyName ?? null,
+    gravityPullPct: 0,
+    selectedJumpSystemName: sector[1].name,
+    selectedJumpDistanceLY: distanceLY(lave, sector[1]),
+    canJumpSelected: true,
+    autoDockActive: false,
+    canAutoDock: false,
+    hyperspaceCountdown: null,
+    hyperspaceFlash: 0,
+    isScoopingFuel: false,
+    sunDistanceMeters: 38000,
+    shipId: 'courier',
+    shipName: 'Kestrel Courier',
+    upgrades: trading.upgrades,
+    asteroidsCleared: 2,
+    pirateKills: 3,
+    combatRank: 'Poor',
+    activePirateCount: 0,
+    activePatrolCount: 1,
+    activeCommercialCount: 1,
+    hostileMarkers: [],
+    distanceFlownKm: 18.4,
+    invertPitch: false,
+    mouseSteerEnabled: true,
+    mouseSteerActive: false,
+    gimbalLocked: false,
+    cameraMode: 'cockpit',
+    muted: false,
+    volume: 0.7,
+    voiceEnabled: true,
+    target: null,
+    waypoints: [
+      {
+        id: 'station-bay',
+        name: lave.stationName,
+        kind: 'station',
+        distanceMeters: 2200,
+        subtitle: lave.faction,
+      },
+    ],
+    lockedWaypointId: 'station-bay',
+    docking: {
+      distanceMeters: 2200,
+      speedMps: 145,
+      lateralOffset: 0,
+      facingAngleDeg: 0,
+      corridorAngleDeg: 0,
+      isSpeedSafe: false,
+      isCorridorAligned: false,
+      isOrientationAligned: false,
+      isReadyToDock: false,
+      isInsideBay: false,
+      statusLabel: 'APPROACH',
+    },
+    alertMessage: null,
+    activeContracts: [],
+  };
+
+  const farTarget = sector[sector.length - 1];
+  const routePlan = planMultiHopRoute(
+    lave,
+    farTarget,
+    sector,
+    trading.fuel,
+    trading.maxFuel,
+    trading.discoveredSystemIds,
+    trading.upgrades.fuelScoop
+  );
+
+  const overview = selectNexusOverview({
+    hud: mockHud,
+    trading,
+    systems: sector,
+    currentSystem: lave,
+    selectedMapSystem: sector[1],
+    routeDestSystem: farTarget,
+    activeRoutePlan: routePlan,
+  });
+  assert.equal(overview.vesselInfo.shipName, 'Kestrel Courier');
+  assert.equal(overview.vesselStatus.hull, 88);
+  assert.equal(overview.vesselStatus.powerCapacitorSupported, false);
+  assert.equal(overview.pilotInfo.factionStandings.length, 7);
+  assert.equal(overview.systemStatus.nexusOnline, true);
+  assert.equal(overview.systemInfo.dockedStationName, null);
+
+  const shipDetails = selectNexusShipDetails(mockHud, trading);
+  assert.equal(shipDetails.weaponSystems.cannonCount, 2);
+  assert.equal(shipDetails.equipmentSlots.installedCount, 1); // fuelScoop only
+  assert.equal(shipDetails.equipmentSlots.availableCount, 3);
+  assert.equal(shipDetails.cargoCapacity.used, 6);
+  assert.equal(shipDetails.cargoCapacity.remaining, 14);
+
+  const cargo = selectNexusCargoManifest(trading);
+  assert.equal(cargo.summary.cargoUsed, 6);
+  assert.equal(cargo.summary.totalWeightTons, 6);
+  assert.equal(cargo.items.length, 2);
+  const foodItem = cargo.items.find((i) => i.id === 'food');
+  const salvageItem = cargo.items.find((i) => i.id === 'minerals');
+  assert.ok(foodItem && foodItem.avgCostBasis !== null && foodItem.description.length > 10);
+  assert.ok(salvageItem && salvageItem.avgCostBasis === null);
+
+  const nav = selectNexusNavigationIntel({
+    hud: mockHud,
+    trading,
+    systems: sector,
+    currentSystem: lave,
+    selectedMapSystem: sector[1],
+    routeDestSystem: farTarget,
+    activeRoutePlan: routePlan,
+  });
+  assert.equal(nav.sectorSummary.totalSystems, 64);
+  assert.equal(nav.activeWaypoint?.id, 'station-bay');
+  assert.ok(nav.nearbySystems.length >= 5);
+  assert.ok(nav.nearbySystems[0].distanceLY <= nav.nearbySystems[1].distanceLY);
+
+  const db = selectNexusDatabase({ systems: sector, currentSystem: lave, trading });
+  assert.equal(db.factions.length, 7);
+  assert.equal(db.systems.length, 64);
+  assert.equal(db.shipClasses.length, 4);
+
+  const laveEntry = db.systems.find((s) => s.id === lave.id)!;
+  assert.equal(laveEntry.discovered, true);
+  assert.equal(laveEntry.anomalyMasked, false);
+  assert.ok(laveEntry.marketQuotes && laveEntry.marketQuotes.length === 7);
+
+  const unvisitedEntry = db.systems.find((s) => s.id !== lave.id)!;
+  assert.equal(unvisitedEntry.discovered, false);
+  assert.equal(unvisitedEntry.anomalyMasked, true);
+  assert.equal(unvisitedEntry.stellarClassLabel, null);
+  assert.equal(unvisitedEntry.marketQuotes, null);
+  assert.match(unvisitedEntry.anomalyStatusLabel, /UNCHARTED/);
+});
+
 
 
 

@@ -6,9 +6,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GalaxyMapModal } from './components/GalaxyMapModal';
 import { GameHud } from './components/GameHud';
+import { NexusOverlay } from './components/NexusOverlay';
 import { EscapePodModal, GameOverModal, PauseModal } from './components/StatusModals';
 import { TitleOverlay } from './components/TitleOverlay';
 import { type SaleToast, TradingModal } from './components/TradingModal';
+import type { NexusSectionId } from './game/nexus';
 import { SpaceSimEngine } from './game/SpaceSimEngine';
 import { getCombatRankProgress } from './game/combat';
 import {
@@ -28,6 +30,7 @@ import {
   planMultiHopRoute,
 } from './game/galaxy';
 import { getFactionStanding } from './game/factions';
+import { COMMERCIAL_DESTRUCTION_REP_PENALTY } from './game/commercial';
 import { PATROL_DESTRUCTION_REP_PENALTY } from './game/patrols';
 import { markSystemDiscovered } from './game/phenomena';
 import {
@@ -124,6 +127,7 @@ function createInitialHud(
     combatRank: getCombatRankProgress(initialTrading.pirateKills).rank,
     activePirateCount: 0,
     activePatrolCount: 0,
+    activeCommercialCount: 0,
     hostileMarkers: [],
     distanceFlownKm: 0,
     invertPitch: initialSettings.invertPitch,
@@ -217,6 +221,8 @@ export default function App() {
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(initialSession.savedAt);
   const [hasSavedLog, setHasSavedLog] = useState<boolean>(initialSession.hasSavedLog);
   const [starMapOpen, setStarMapOpen] = useState(false);
+  const [nexusOpen, setNexusOpen] = useState(false);
+  const [nexusSection, setNexusSection] = useState<NexusSectionId>('overview');
   const [selectedMapSystemId, setSelectedMapSystemId] = useState<string | null>(null);
   const [routeDestinationId, setRouteDestinationId] = useState<string | null>(null);
   const [escapePodSummary, setEscapePodSummary] = useState<{
@@ -470,8 +476,22 @@ export default function App() {
           return nextState;
         });
       },
+      onCommercialDestroyed: (_vesselName, faction) => {
+        setTrading((prev) => {
+          const penaltyRes = grantFactionReputation(
+            prev,
+            faction,
+            -COMMERCIAL_DESTRUCTION_REP_PENALTY
+          );
+          const nextState = penaltyRes.state;
+          syncEngineTrading(nextState);
+          persistSave(nextState);
+          return nextState;
+        });
+      },
       onEscapePodEjected: () => {
         setStarMapOpen(false);
+        setNexusOpen(false);
         setTradeFeedback(null);
         setTrading((prev) => {
           const sys = galaxySector.find((s) => s.id === prev.systemId) ?? defaultSystem;
@@ -495,6 +515,7 @@ export default function App() {
       },
       onHyperspaceComplete: (destination, fuelUsedLY) => {
         setStarMapOpen(false);
+        setNexusOpen(false);
         const targetRouteId = routeDestinationIdRef.current;
         if (!targetRouteId || targetRouteId === destination.id) {
           setRouteDestinationId(null);
@@ -582,20 +603,25 @@ export default function App() {
     hudTheme,
   ]);
 
-  // Sync Star Map open state and selected jump system into engine
+  // Sync Star Map & NEXUS open state and selected jump system into engine
   useEffect(() => {
     engineRef.current?.setStarMapOpen(starMapOpen);
   }, [starMapOpen]);
+
+  useEffect(() => {
+    engineRef.current?.setNexusOpen(nexusOpen);
+  }, [nexusOpen]);
 
   useEffect(() => {
     engineRef.current?.setSelectedJumpSystem(selectedJumpSystem);
   }, [selectedJumpSystem]);
 
   useEffect(() => {
-    if (hud.hyperspaceCountdown !== null && starMapOpen) {
-      setStarMapOpen(false);
+    if (hud.hyperspaceCountdown !== null) {
+      if (starMapOpen) setStarMapOpen(false);
+      if (nexusOpen) setNexusOpen(false);
     }
-  }, [hud.hyperspaceCountdown, starMapOpen]);
+  }, [hud.hyperspaceCountdown, starMapOpen, nexusOpen]);
 
   // Keep Trading hull synced with latest live HUD hull on docking
   useEffect(() => {
@@ -619,7 +645,7 @@ export default function App() {
     }
   }, [hud.phase]);
 
-  // Global Title / Pause / StarMap keyboard shortcuts
+  // Global Title / NEXUS / Pause / StarMap keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (hud.phase === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
@@ -627,7 +653,52 @@ export default function App() {
         engineRef.current?.launch();
         return;
       }
-      if ((e.code === 'Escape' || e.code === 'KeyP') && !e.repeat) {
+
+      if (e.code === 'Tab' && !e.repeat) {
+        const pauseMenuOpen = hud.phase === 'paused' && !hud.isDocked;
+        const canAccessNexus =
+          hud.phase !== 'title' &&
+          hud.phase !== 'gameover' &&
+          !escapePodSummary &&
+          hud.hyperspaceCountdown === null &&
+          !pauseMenuOpen;
+        if (canAccessNexus) {
+          e.preventDefault();
+          engineRef.current?.audio.unlock();
+          engineRef.current?.audio.playUiBlip('tab');
+          setStarMapOpen(false);
+          setNexusOpen((prev) => !prev);
+          return;
+        }
+      }
+
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      const isTextInputFocused =
+        targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
+
+      if (e.code === 'Escape' && !e.repeat) {
+        if (nexusOpen) {
+          e.preventDefault();
+          engineRef.current?.audio.playUiBlip('tab');
+          setNexusOpen(false);
+          return;
+        }
+        if (starMapOpen) {
+          e.preventDefault();
+          setStarMapOpen(false);
+          return;
+        }
+        if (hud.phase === 'playing') {
+          e.preventDefault();
+          engineRef.current?.pause();
+        } else if (hud.phase === 'paused' && !hud.isDocked) {
+          e.preventDefault();
+          engineRef.current?.resume();
+        }
+        return;
+      }
+
+      if (e.code === 'KeyP' && !e.repeat && !nexusOpen && !isTextInputFocused) {
         if (starMapOpen) {
           e.preventDefault();
           setStarMapOpen(false);
@@ -644,7 +715,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hud.phase, hud.isDocked, starMapOpen]);
+  }, [hud.phase, hud.isDocked, hud.hyperspaceCountdown, starMapOpen, nexusOpen, escapePodSummary]);
 
   const handleLaunch = () => {
     engineRef.current?.launch();
@@ -674,6 +745,7 @@ export default function App() {
     setLastSavedAt(null);
     setHasSavedLog(false);
     setStarMapOpen(false);
+    setNexusOpen(false);
     setSelectedMapSystemId(null);
     setRouteDestinationId(null);
     setEscapePodSummary(null);
@@ -949,6 +1021,7 @@ export default function App() {
         .nextIds,
     };
     setStarMapOpen(false);
+    setNexusOpen(false);
     setSelectedMapSystemId(null);
     setRouteDestinationId(null);
     setTrading(nextState);
@@ -960,12 +1033,14 @@ export default function App() {
   const handleUndock = () => {
     setTradeFeedback(null);
     setSaleToast(null);
+    setNexusOpen(false);
     persistSave(trading);
     engineRef.current?.undock();
   };
 
   const handleInitiateJump = () => {
     setStarMapOpen(false);
+    setNexusOpen(false);
     engineRef.current?.triggerHyperspaceJump();
   };
 
@@ -983,7 +1058,9 @@ export default function App() {
         ref={canvasMountRef}
         data-testid="space-viewport"
         className={`fixed inset-0 w-full h-full ${
-          hud.phase === 'playing' && !starMapOpen && !hud.isDocked ? 'cursor-crosshair' : ''
+          hud.phase === 'playing' && !starMapOpen && !nexusOpen && !hud.isDocked
+            ? 'cursor-crosshair'
+            : ''
         }`}
       />
 
@@ -1000,7 +1077,7 @@ export default function App() {
       {hud.phase === 'playing' && (
         <GameHud
           hud={hud}
-          uiOverlayOpen={starMapOpen || Boolean(escapePodSummary)}
+          uiOverlayOpen={starMapOpen || nexusOpen || Boolean(escapePodSummary)}
           radarCanvasRef={radarCanvasRef}
           onDockNow={() => engineRef.current?.triggerManualDockIfReady()}
           onToggleAutoDock={() => engineRef.current?.toggleAutoDock()}
@@ -1011,7 +1088,14 @@ export default function App() {
           onToggleStarMap={() => {
             engineRef.current?.audio.unlock();
             engineRef.current?.audio.playUiBlip('tab');
+            setNexusOpen(false);
             setStarMapOpen((prev) => !prev);
+          }}
+          onToggleNexus={() => {
+            engineRef.current?.audio.unlock();
+            engineRef.current?.audio.playUiBlip('tab');
+            setStarMapOpen(false);
+            setNexusOpen((prev) => !prev);
           }}
           onTriggerJump={() => engineRef.current?.triggerHyperspaceJump()}
           routeSummary={
@@ -1027,7 +1111,7 @@ export default function App() {
       )}
 
       <GalaxyMapModal
-        open={starMapOpen && hud.phase === 'playing' && !hud.isDocked}
+        open={starMapOpen && (hud.phase === 'playing' || hud.isDocked) && !nexusOpen && !escapePodSummary}
         systems={galaxySector}
         currentSystem={currentSystem}
         selectedSystem={selectedMapSystem}
@@ -1086,6 +1170,37 @@ export default function App() {
         onSaveGame={handleManualSave}
         onResetGame={() => handleRestartSector(true)}
         onUndock={handleUndock}
+        onOpenNexus={() => {
+          engineRef.current?.audio.unlock();
+          engineRef.current?.audio.playUiBlip('tab');
+          setStarMapOpen(false);
+          setNexusOpen(true);
+        }}
+      />
+
+      <NexusOverlay
+        open={nexusOpen && hud.phase !== 'title' && hud.phase !== 'gameover' && !escapePodSummary}
+        activeSection={nexusSection}
+        onSelectSection={(sec) => {
+          engineRef.current?.audio.playUiBlip('tab');
+          setNexusSection(sec);
+        }}
+        onClose={() => {
+          engineRef.current?.audio.playUiBlip('tab');
+          setNexusOpen(false);
+        }}
+        onOpenGalaxyMap={() => {
+          engineRef.current?.audio.playUiBlip('tab');
+          setNexusOpen(false);
+          setStarMapOpen(true);
+        }}
+        hud={hud}
+        trading={trading}
+        systems={galaxySector}
+        currentSystem={currentSystem}
+        selectedMapSystem={selectedMapSystem}
+        routeDestSystem={routeDestSystem}
+        activeRoutePlan={activeRoutePlan}
       />
 
       {escapePodSummary && (
@@ -1098,7 +1213,7 @@ export default function App() {
         />
       )}
 
-      {hud.phase === 'paused' && !hud.isDocked && (
+      {hud.phase === 'paused' && !hud.isDocked && !nexusOpen && (
         <PauseModal
           hud={hud}
           hudTheme={hudTheme}

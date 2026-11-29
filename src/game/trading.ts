@@ -77,7 +77,7 @@ export function getMaxShieldForUpgrades(
   return Math.round(spec.baseShield * (upgrades.shieldBooster ? 1.5 : 1));
 }
 
-const BASE_COMMODITIES: Omit<CommodityMarketItem, 'price' | 'stock' | 'trend'>[] = [
+export const BASE_COMMODITIES: Omit<CommodityMarketItem, 'price' | 'stock' | 'trend'>[] = [
   { id: 'food', name: 'Food', unit: 't', basePrice: 16, category: 'Provisions' },
   { id: 'textiles', name: 'Textiles', unit: 't', basePrice: 22, category: 'Provisions' },
   { id: 'minerals', name: 'Minerals', unit: 't', basePrice: 28, category: 'Materials' },
@@ -86,6 +86,16 @@ const BASE_COMMODITIES: Omit<CommodityMarketItem, 'price' | 'stock' | 'trend'>[]
   { id: 'computers', name: 'Computers', unit: 't', basePrice: 96, category: 'High-Tech' },
   { id: 'luxury_goods', name: 'Luxury Goods', unit: 't', basePrice: 132, category: 'High-Tech' },
 ];
+
+export const COMMODITY_DESCRIPTIONS: Record<string, string> = {
+  food: 'Hydroponic rations, preserved grain, and orbital station life-support provisions.',
+  textiles: 'Synthetic thermal fabrics, pressure-suit liners, and bulk industrial weaves.',
+  minerals: 'Raw asteroid-belt ores, unrefined silicates, and planetary extraction stock.',
+  alloys: 'Smelted structural plating, hull-grade composites, and refined metallic ingots.',
+  machinery: 'Heavy refinery actuators, mining drills, and orbital shipyard fabrication tooling.',
+  computers: 'Navigation avionics, telemetry processors, and solid-state starship control cores.',
+  luxury_goods: 'Rare biosphere vintages, precision instruments, and high-margin diplomatic cargo.',
+};
 
 const ECONOMY_PRICE_FACTORS: Record<EconomyType, Record<string, number>> = {
   'Rich Agricultural': {

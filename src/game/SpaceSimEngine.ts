@@ -22,6 +22,14 @@ import {
   getCombatRankProgress,
   getSecuritySpawnConfig,
 } from './combat';
+import { CommercialManager } from './CommercialManager';
+import {
+  COMMERCIAL_DESTRUCTION_REP_PENALTY,
+  evaluateCommercialSpawn,
+  formatCommercialBehaviorLabel,
+  getCommercialRadarClassificationLabel,
+  getCommercialSpawnConfig,
+} from './commercial';
 import { canJumpToSystem, MAX_JUMP_RANGE_LY } from './galaxy';
 import { getApproachCommsHail, getFactionSpec, getStationArchetypeLabel } from './factions';
 import { detectSoftwareGl } from './LowPolyHelpers';
@@ -87,6 +95,11 @@ export interface SpaceSimCallbacks {
   ) => void;
   onPirateDestroyed: (pirateName: string, bountyCr: number, missionContractId?: string) => void;
   onPatrolDestroyed?: (patrolName: string, faction: FactionName) => void;
+  onCommercialDestroyed?: (
+    vesselName: string,
+    faction: FactionName,
+    classification: string
+  ) => void;
   onEscapePodEjected: () => void;
   onPhaseChange: (phase: GamePhase) => void;
   onToggleStarMap: () => void;
@@ -107,6 +120,7 @@ export class SpaceSimEngine {
   private readonly asteroids: AsteroidField;
   private readonly pirates: PirateManager;
   private readonly patrols: PatrolManager;
+  private readonly commercials: CommercialManager;
   private readonly oddities: SpaceOddityManager;
   private readonly particles: ParticleField;
   private readonly radar = new RadarHUD();
@@ -116,6 +130,7 @@ export class SpaceSimEngine {
   private phase: GamePhase = 'title';
   private isDocked = false;
   private starMapOpen = false;
+  private nexusOpen = false;
   private cameraMode: CameraMode = 'cockpit';
   private credits = 100.0;
   private cargoUsed = 0;
@@ -143,6 +158,7 @@ export class SpaceSimEngine {
   private pirateSpawnTimer = 5.0;
   private pirateCooldownTimer = 0;
   private patrolSpawnTimer = 8.0;
+  private commercialSpawnTimer = 5.5;
   private activeContracts: Contract[] = [];
   private factionReputation: Partial<Record<FactionName, number>> = {};
   private spawnedBountyContractIds = new Set<string>();
@@ -239,6 +255,9 @@ export class SpaceSimEngine {
     this.patrols = new PatrolManager();
     this.scene.add(this.patrols.group);
 
+    this.commercials = new CommercialManager();
+    this.scene.add(this.commercials.group);
+
     this.oddities = new SpaceOddityManager(this.systemLayout.anomaly);
     this.scene.add(this.oddities.group);
 
@@ -285,11 +304,16 @@ export class SpaceSimEngine {
     }
     this.pirates.reset();
     this.patrols.reset();
+    this.commercials.reset();
     this.pirateCooldownTimer = 0;
     this.pirateSpawnTimer = getSecuritySpawnConfig(system.securityLevel).checkIntervalSec;
     this.patrolSpawnTimer = Math.min(
       10,
       getPatrolSpawnConfig(system.securityLevel).checkIntervalSec * 0.55
+    );
+    this.commercialSpawnTimer = Math.min(
+      8,
+      getCommercialSpawnConfig(system.economy, system.securityLevel).checkIntervalSec * 0.5
     );
     this.spawnedBountyContractIds.clear();
     this.gravityPullPct = 0;
@@ -326,6 +350,21 @@ export class SpaceSimEngine {
     if (open) {
       this.keysHeld.clear();
       this.resetMouseFlightInput();
+    }
+    this.emitHudSnapshot();
+  }
+
+  public setNexusOpen(open: boolean): void {
+    if (this.nexusOpen === open) return;
+    this.nexusOpen = open;
+    if (open) {
+      this.keysHeld.clear();
+      this.resetMouseFlightInput();
+      this.audio.updateThruster(0, false, 0);
+    } else {
+      this.keysHeld.clear();
+      this.resetMouseFlightInput();
+      this.lastTime = performance.now();
     }
     this.emitHudSnapshot();
   }
@@ -615,6 +654,22 @@ export class SpaceSimEngine {
         pos: pat.position,
       });
     }
+    for (const com of this.commercials.vessels) {
+      if (com.destroyed) continue;
+      const radarClassLabel = getCommercialRadarClassificationLabel(com.radarKind);
+      list.push({
+        id: com.id,
+        name: com.name,
+        kind: com.radarKind,
+        wpKind: com.radarKind,
+        subtitle:
+          com.radarKind === 'unknown'
+            ? `${radarClassLabel} · ${com.classification}`
+            : `${getFactionSpec(com.faction).shortName} · ${com.classification}`,
+        faction: com.faction,
+        pos: com.position,
+      });
+    }
     for (const p of this.systemLayout.planets) {
       list.push({
         id: p.id,
@@ -700,7 +755,11 @@ export class SpaceSimEngine {
         ? `HOSTILE LOCK → ${next.name.toUpperCase()}`
         : next.kind === 'patrol' && next.faction
           ? `PATROL LOCK → ${next.name.toUpperCase()} (${getFactionSpec(next.faction).shortName.toUpperCase()})`
-          : `NAV LOCK → ${next.name}`,
+          : next.kind === 'unknown'
+            ? `UNKNOWN CONTACT → ${next.name.toUpperCase()}`
+            : next.kind === 'commercial' && next.faction
+              ? `COMMERCIAL LOCK → ${next.name.toUpperCase()} (${getFactionSpec(next.faction).shortName.toUpperCase()})`
+              : `NAV LOCK → ${next.name}`,
       1.8
     );
     this.emitHudSnapshot();
@@ -764,6 +823,7 @@ export class SpaceSimEngine {
     this.audio.unlock();
     this.autoDockActive = false;
     this.starMapOpen = false;
+    this.nexusOpen = false;
     this.keysHeld.clear();
     if (this.phase === 'paused') {
       this.setPhase('playing');
@@ -788,6 +848,7 @@ export class SpaceSimEngine {
     this.resetMouseFlightInput();
     this.isDocked = false;
     this.starMapOpen = false;
+    this.nexusOpen = false;
     this.autoDockActive = false;
     this.setPhase('playing');
     this.emitHudSnapshot();
@@ -839,6 +900,7 @@ export class SpaceSimEngine {
     this.resetMouseFlightInput();
     this.isDocked = false;
     this.starMapOpen = false;
+    this.nexusOpen = false;
     this.autoDockActive = false;
     this.hyperspaceCountdown = null;
     this.hyperspaceFlash = 0;
@@ -857,6 +919,7 @@ export class SpaceSimEngine {
     this.isScoopingFuel = false;
     this.pirates.reset();
     this.patrols.reset();
+    this.commercials.reset();
     this.ship.setShipClass(DEFAULT_SHIP_ID);
     this.ship.reset();
     this.ship.applyUpgrades(this.upgrades);
@@ -893,6 +956,7 @@ export class SpaceSimEngine {
     this.resetMouseFlightInput();
     this.pirates.reset();
     this.patrols.reset();
+    this.commercials.reset();
     this.ship.velocity.set(0, 0, 0);
     this.ship.throttle = 0;
     this.audio.updateThruster(0, false, 0);
@@ -955,8 +1019,11 @@ export class SpaceSimEngine {
 
   private attachInputListeners(): void {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (this.phase === 'playing') {
+      if (this.phase === 'playing' && !this.nexusOpen) {
         this.audio.unlock();
+      }
+      if (this.nexusOpen) {
+        return;
       }
       if (
         ['ArrowUp', 'ArrowDown', 'Space', 'KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE'].includes(
@@ -1043,6 +1110,7 @@ export class SpaceSimEngine {
         this.phase !== 'playing' ||
         this.isDocked ||
         this.starMapOpen ||
+        this.nexusOpen ||
         !this.mouseSteerEnabled
       ) {
         return;
@@ -1061,6 +1129,7 @@ export class SpaceSimEngine {
         this.phase === 'playing' &&
         !this.isDocked &&
         !this.starMapOpen &&
+        !this.nexusOpen &&
         e.target === this.renderer.domElement
       ) {
         this.mouseFireHeld = true;
@@ -1074,7 +1143,7 @@ export class SpaceSimEngine {
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (this.phase !== 'playing' || this.isDocked || this.starMapOpen) {
+      if (this.phase !== 'playing' || this.isDocked || this.starMapOpen || this.nexusOpen) {
         return;
       }
       e.preventDefault();
@@ -1128,7 +1197,7 @@ export class SpaceSimEngine {
   private cleanupListeners: () => void = () => {};
 
   private readFlightInput(): FlightInputState {
-    if (this.starMapOpen) {
+    if (this.starMapOpen || this.nexusOpen) {
       return {
         pitchUp: false,
         pitchDown: false,
@@ -1223,6 +1292,10 @@ export class SpaceSimEngine {
   }
 
   private stepSimulation(dt: number): void {
+    if (this.nexusOpen && this.phase !== 'title') {
+      return;
+    }
+
     if (this.phase !== 'paused') {
       this.station.update(dt);
       this.planetSystem.update(dt);
@@ -1361,11 +1434,13 @@ export class SpaceSimEngine {
       this.updateContractBountySpawns();
       this.updateSecurityPirateSpawns(dt);
       this.updateSecurityPatrolSpawns(dt);
+      this.updateCommercialTrafficSpawns(dt);
       const prevActivePirates = this.pirates.getActiveCount();
       this.pirates.update(dt, this.ship.position, this.ship.velocity, () => {
         this.audio.playEnemyLaser();
       });
       this.patrols.update(dt, this.ship.position);
+      this.commercials.update(dt, this.ship.position);
       if (
         prevActivePirates > 0 &&
         this.pirates.getActiveCount() === 0 &&
@@ -1670,6 +1745,36 @@ export class SpaceSimEngine {
     );
   }
 
+  private updateCommercialTrafficSpawns(dt: number): void {
+    if (this.isDocked || this.hyperspaceCountdown !== null || this.autoDockActive) return;
+    this.commercialSpawnTimer -= dt;
+    if (this.commercialSpawnTimer > 0) return;
+
+    const cfg = getCommercialSpawnConfig(
+      this.currentSystem.economy,
+      this.currentSystem.securityLevel
+    );
+    this.commercialSpawnTimer = cfg.checkIntervalSec;
+
+    const evalRes = evaluateCommercialSpawn({
+      economy: this.currentSystem.economy,
+      securityLevel: this.currentSystem.securityLevel,
+      activeCommercialCount: this.commercials.getActiveCount(),
+      stationDistanceMeters: this.ship.position.distanceTo(this.station.group.position),
+      randomRoll: Math.random(),
+    });
+    if (!evalRes.shouldSpawn) return;
+
+    this.ship.getForward(_fwd);
+    this.commercials.spawnCommercialVessel(
+      this.ship.position,
+      _fwd,
+      this.currentSystem.faction,
+      this.systemLayout,
+      Math.random()
+    );
+  }
+
   private checkLaserHits(): void {
     for (const bolt of this.ship.laserPool) {
       if (!bolt.active) continue;
@@ -1751,6 +1856,59 @@ export class SpaceSimEngine {
             this.setAlert(
               `WARNING: CEASE FIRE ON ${getFactionSpec(patrol.faction).shortName.toUpperCase()} PATROL!`,
               2.4
+            );
+          }
+          break;
+        }
+      }
+      if (consumed) continue;
+
+      for (const vessel of this.commercials.vessels) {
+        if (vessel.destroyed) continue;
+        const distCom = bolt.pos.distanceTo(vessel.position);
+        if (distCom <= vessel.collisionRadius + 5.0) {
+          bolt.active = false;
+          bolt.mesh.visible = false;
+          consumed = true;
+          const cRes = this.commercials.damageVessel(vessel, this.ship.getLaserDamage());
+          if (cRes.destroyed) {
+            this.hitstopTimer = 0.05;
+            this.trauma = Math.min(1, this.trauma + 0.5);
+            this.audio.playExplosion();
+            this.particles.spawnBurst(
+              vessel.position,
+              28,
+              84,
+              vessel.radarKind === 'unknown' ? 0xc084fc : 0x34d399,
+              2.1
+            );
+            const dropUnits = Math.random() < 0.45 ? 2 : 1;
+            this.asteroids.spawnCanister(vessel.position, vessel.cargoCommodityId, dropUnits, 0);
+            if (this.lockedWaypointId === vessel.id) {
+              this.lockedWaypointId = 'station-bay';
+            }
+            this.callbacks.onCommercialDestroyed?.(
+              vessel.name,
+              vessel.faction,
+              vessel.classification
+            );
+            this.setAlert(
+              `${vessel.name.toUpperCase()} DESTROYED · CARGO DROPPED · -${COMMERCIAL_DESTRUCTION_REP_PENALTY} ${getFactionSpec(vessel.faction).shortName.toUpperCase()} REP`,
+              3.4
+            );
+          } else {
+            this.audio.playImpact(false);
+            const sparkColor = cRes.shieldHit
+              ? vessel.radarKind === 'unknown'
+                ? 0xc084fc
+                : 0x34d399
+              : 0xfbbf24;
+            this.particles.spawnBurst(bolt.pos, 10, 50, sparkColor, 0.78);
+            this.setAlert(
+              vessel.radarKind === 'unknown'
+                ? 'WARNING: UNKNOWN CONTACT TAKING FIRE'
+                : `DISTRESS SIGNAL: ${getFactionSpec(vessel.faction).shortName.toUpperCase()} COMMERCIAL VESSEL UNDER FIRE`,
+              2.2
             );
           }
           break;
@@ -2040,6 +2198,7 @@ export class SpaceSimEngine {
     this.wasCruiseActive = false;
     this.pirates.reset();
     this.patrols.reset();
+    this.commercials.reset();
     this.ship.restoreFullIntegrity();
     this.isDocked = true;
     this.audio.updateThruster(0, false, 0);
@@ -2274,6 +2433,25 @@ export class SpaceSimEngine {
       }
     }
 
+    for (const com of this.commercials.vessels) {
+      if (com.destroyed) continue;
+      _toTarget.copy(com.position).sub(this.ship.position);
+      const dist = _toTarget.length();
+      if (dist <= 4000) {
+        blips.push(
+          projectToRadarBlip({
+            id: com.id,
+            kind: com.radarKind,
+            worldOffset: _toTarget,
+            shipRight: _right,
+            shipUp: _up,
+            shipForward: _fwd,
+            radarRange: 3200,
+          })
+        );
+      }
+    }
+
     // Build Waypoint list & lock onto active waypoint
     const waypointSpecs = this.getWaypointOrder();
     const waypoints: NavWaypointSummary[] = waypointSpecs.map((wp) => {
@@ -2360,6 +2538,17 @@ export class SpaceSimEngine {
           target.hullPct = Math.round((lockedPatrol.hull / lockedPatrol.maxHull) * 100);
           target.shieldPct = Math.round((lockedPatrol.shield / lockedPatrol.maxShield) * 100);
         }
+      } else if (activeSpec.kind === 'commercial' || activeSpec.kind === 'unknown') {
+        const lockedCom = this.commercials.vessels.find(
+          (c) => c.id === activeSpec.id && !c.destroyed
+        );
+        if (lockedCom) {
+          target.faction = lockedCom.faction;
+          target.classification = lockedCom.classification;
+          target.flightPhase = formatCommercialBehaviorLabel(lockedCom.behavior);
+          target.hullPct = Math.round((lockedCom.hull / lockedCom.maxHull) * 100);
+          target.shieldPct = Math.round((lockedCom.shield / lockedCom.maxShield) * 100);
+        }
       }
     }
 
@@ -2442,6 +2631,7 @@ export class SpaceSimEngine {
       combatRank: getCombatRankProgress(this.pirateKills).rank,
       activePirateCount: this.pirates.getActiveCount(),
       activePatrolCount: this.patrols.getActiveCount(),
+      activeCommercialCount: this.commercials.getActiveCount(),
       hostileMarkers,
       distanceFlownKm: this.ship.distanceFlownKm,
       invertPitch: this.ship.invertPitch,

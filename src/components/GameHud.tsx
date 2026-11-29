@@ -18,6 +18,7 @@ interface GameHudProps {
   onSelectWaypoint: (id: string) => void;
   onSelectTarget: (id: string) => void;
   onToggleStarMap: () => void;
+  onToggleNexus: () => void;
   onTriggerJump: () => void;
   routeSummary?: {
     destinationName: string;
@@ -54,6 +55,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onSelectWaypoint,
   onSelectTarget,
   onToggleStarMap,
+  onToggleNexus,
   onTriggerJump,
   routeSummary = null,
 }) => {
@@ -312,15 +314,19 @@ export const GameHud: React.FC<GameHudProps> = ({
                 ? 'border-[var(--hud-accent)]'
                 : target.kind === 'patrol'
                   ? 'border-sky-400'
-                  : target.kind === 'planet'
-                    ? 'border-violet-400/85'
-                    : target.kind === 'canister'
-                      ? 'border-emerald-400/85'
-                      : target.kind === 'comet'
-                        ? 'border-cyan-300/90'
-                        : target.kind === 'nebula'
-                          ? 'border-fuchsia-400/85'
-                          : 'border-amber-400/80'
+                  : target.kind === 'commercial'
+                    ? 'border-emerald-400'
+                    : target.kind === 'unknown'
+                      ? 'border-purple-400'
+                      : target.kind === 'planet'
+                        ? 'border-violet-400/85'
+                        : target.kind === 'canister'
+                          ? 'border-emerald-400/85'
+                          : target.kind === 'comet'
+                            ? 'border-cyan-300/90'
+                            : target.kind === 'nebula'
+                              ? 'border-fuchsia-400/85'
+                              : 'border-amber-400/80'
             }`}
             style={{
               clipPath:
@@ -331,12 +337,20 @@ export const GameHud: React.FC<GameHudProps> = ({
             className={`rounded-md font-mono-tech text-[10px] tracking-wider whitespace-nowrap text-center mt-2 px-1.5 py-0.5 bg-[#090d16]/78 border ${
               target.kind === 'patrol'
                 ? 'border-sky-400/65 text-sky-200'
-                : 'hud-panel text-[var(--hud-accent-bright)]'
+                : target.kind === 'commercial'
+                  ? 'border-emerald-400/65 text-emerald-200'
+                  : target.kind === 'unknown'
+                    ? 'border-purple-400/65 text-purple-200'
+                    : 'hud-panel text-[var(--hud-accent-bright)]'
             }`}
           >
             {target.kind === 'patrol' && target.faction
               ? `${target.name} · ${getFactionSpec(target.faction).shortName} · ${formatDistance(target.distanceMeters)}`
-              : `${target.name.split('//')[0].trim()} · ${formatDistance(target.distanceMeters)}`}
+              : target.kind === 'commercial' && target.faction
+                ? `${target.name} · ${getFactionSpec(target.faction).shortName} · ${formatDistance(target.distanceMeters)}`
+                : target.kind === 'unknown'
+                  ? `${target.name} · UNKNOWN VESSEL · ${formatDistance(target.distanceMeters)}`
+                  : `${target.name.split('//')[0].trim()} · ${formatDistance(target.distanceMeters)}`}
           </div>
         </div>
       )}
@@ -367,17 +381,21 @@ export const GameHud: React.FC<GameHudProps> = ({
                   ? '#f87171'
                   : target.kind === 'patrol'
                     ? '#38bdf8'
-                    : target.kind === 'planet'
-                      ? '#a78bfa'
-                      : target.kind === 'comet'
-                        ? '#67e8f9'
-                        : target.kind === 'nebula'
-                          ? '#f472b6'
-                          : target.kind === 'star' ||
-                              target.kind === 'asteroid_belt' ||
-                              target.kind === 'derelict'
-                            ? '#fbbf24'
-                            : 'var(--hud-accent)'
+                    : target.kind === 'commercial'
+                      ? '#34d399'
+                      : target.kind === 'unknown'
+                        ? '#c084fc'
+                        : target.kind === 'planet'
+                          ? '#a78bfa'
+                          : target.kind === 'comet'
+                            ? '#67e8f9'
+                            : target.kind === 'nebula'
+                              ? '#f472b6'
+                              : target.kind === 'star' ||
+                                  target.kind === 'asteroid_belt' ||
+                                  target.kind === 'derelict'
+                                ? '#fbbf24'
+                                : 'var(--hud-accent)'
               }
               stroke="#090d16"
               strokeWidth="1.5"
@@ -389,12 +407,20 @@ export const GameHud: React.FC<GameHudProps> = ({
                 ? 'border-rose-400/60 text-rose-200'
                 : target.kind === 'patrol'
                   ? 'border-sky-400/60 text-sky-200'
-                  : 'hud-panel text-[var(--hud-accent-bright)]'
+                  : target.kind === 'commercial'
+                    ? 'border-emerald-400/60 text-emerald-200'
+                    : target.kind === 'unknown'
+                      ? 'border-purple-400/60 text-purple-200'
+                      : 'hud-panel text-[var(--hud-accent-bright)]'
             }`}
           >
             {target.kind === 'patrol' && target.faction
               ? `${target.name} · ${getFactionSpec(target.faction).shortName} · ${formatDistance(target.distanceMeters)}`
-              : `${target.name.split('//')[0].trim()} · ${formatDistance(target.distanceMeters)}`}
+              : target.kind === 'commercial' && target.faction
+                ? `${target.name} · ${getFactionSpec(target.faction).shortName} · ${formatDistance(target.distanceMeters)}`
+                : target.kind === 'unknown'
+                  ? `${target.name} · UNKNOWN · ${formatDistance(target.distanceMeters)}`
+                  : `${target.name.split('//')[0].trim()} · ${formatDistance(target.distanceMeters)}`}
           </div>
         </div>
       )}
@@ -1018,7 +1044,11 @@ export const GameHud: React.FC<GameHudProps> = ({
                   ? 'text-rose-300'
                   : target?.kind === 'patrol'
                     ? 'text-sky-300'
-                    : 'text-slate-100'
+                    : target?.kind === 'commercial'
+                      ? 'text-emerald-300'
+                      : target?.kind === 'unknown'
+                        ? 'text-purple-300'
+                        : 'text-slate-100'
               }`}
             >
               {target ? target.name : 'NO TARGET'}
@@ -1113,6 +1143,81 @@ export const GameHud: React.FC<GameHudProps> = ({
               </div>
             )}
 
+            {/* Commercial & Unknown Vessel Inspection Readout */}
+            {(target?.kind === 'commercial' || target?.kind === 'unknown') && (
+              <div
+                data-testid="hud-commercial-vitals"
+                className={`mt-2 pt-1.5 border-t space-y-1 font-mono-tech text-[10px] ${
+                  target.kind === 'unknown' ? 'border-purple-500/35' : 'border-emerald-500/35'
+                }`}
+              >
+                <div className="flex justify-between items-center gap-2">
+                  <span className="text-slate-400">FACTION</span>
+                  <span
+                    className="font-semibold truncate"
+                    style={{
+                      color: target.faction
+                        ? getFactionSpec(target.faction).badgeColorCss
+                        : '#c084fc',
+                    }}
+                  >
+                    {target.kind === 'unknown'
+                      ? `${target.faction ?? 'The Veil'} (Masked)`
+                      : target.faction ?? 'Independent'}
+                  </span>
+                </div>
+                <div className="flex justify-between items-center gap-2">
+                  <span className="text-slate-400">CLASS</span>
+                  <span
+                    className={`font-semibold truncate ${
+                      target.kind === 'unknown' ? 'text-purple-200' : 'text-emerald-200'
+                    }`}
+                  >
+                    {target.classification ??
+                      (target.kind === 'unknown' ? 'Unknown Vessel' : 'Commercial Vessel')}
+                  </span>
+                </div>
+                {target.flightPhase && (
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-slate-400">VECTOR</span>
+                    <span className="text-slate-200 uppercase font-semibold">
+                      {target.flightPhase}
+                    </span>
+                  </div>
+                )}
+                {(target.shieldPct ?? 0) > 0 && (
+                  <>
+                    <div className="flex justify-between text-sky-300 pt-0.5">
+                      <span>SHIELD</span>
+                      <span>{target.shieldPct ?? 0}%</span>
+                    </div>
+                    <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-sky-400 rounded-full"
+                        style={{ width: `${target.shieldPct ?? 0}%` }}
+                      />
+                    </div>
+                  </>
+                )}
+                <div
+                  className={`flex justify-between pt-0.5 ${
+                    target.kind === 'unknown' ? 'text-purple-200' : 'text-emerald-200'
+                  }`}
+                >
+                  <span>HULL INTEGRITY</span>
+                  <span>{target.hullPct ?? 0}%</span>
+                </div>
+                <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full rounded-full ${
+                      target.kind === 'unknown' ? 'bg-purple-400' : 'bg-emerald-400'
+                    }`}
+                    style={{ width: `${target.hullPct ?? 0}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             {/* Clickable System Waypoints */}
             {hud.waypoints.length > 0 && (
               <div className="mt-2 pt-2 border-t border-slate-700/60">
@@ -1124,6 +1229,8 @@ export const GameHud: React.FC<GameHudProps> = ({
                     const selected = wp.id === hud.lockedWaypointId;
                     const isPirate = wp.kind === 'pirate';
                     const isPatrol = wp.kind === 'patrol';
+                    const isCommercial = wp.kind === 'commercial';
+                    const isUnknown = wp.kind === 'unknown';
                     const isOddity =
                       wp.kind === 'comet' || wp.kind === 'nebula' || wp.kind === 'derelict';
                     return (
@@ -1142,16 +1249,24 @@ export const GameHud: React.FC<GameHudProps> = ({
                               ? 'bg-rose-500/25 border-rose-400/80 text-rose-100'
                               : isPatrol
                                 ? 'bg-sky-500/25 border-sky-400/80 text-sky-100 font-semibold'
-                                : isOddity
-                                  ? 'bg-cyan-500/20 border-cyan-300/75 text-cyan-100 font-semibold'
-                                  : 'hud-btn-active font-semibold'
+                                : isCommercial
+                                  ? 'bg-emerald-500/25 border-emerald-400/80 text-emerald-100 font-semibold'
+                                  : isUnknown
+                                    ? 'bg-purple-500/25 border-purple-400/80 text-purple-100 font-semibold'
+                                    : isOddity
+                                      ? 'bg-cyan-500/20 border-cyan-300/75 text-cyan-100 font-semibold'
+                                      : 'hud-btn-active font-semibold'
                             : isPirate
                               ? 'bg-rose-950/35 border-rose-500/40 text-rose-200 hover:border-rose-400'
                               : isPatrol
                                 ? 'bg-sky-950/35 border-sky-500/40 text-sky-200 hover:border-sky-400'
-                                : isOddity
-                                  ? 'bg-cyan-950/30 border-cyan-500/35 text-cyan-200 hover:border-cyan-400'
-                                  : 'bg-slate-900/50 border-transparent text-slate-300 hover:border-slate-600/70'
+                                : isCommercial
+                                  ? 'bg-emerald-950/35 border-emerald-500/40 text-emerald-200 hover:border-emerald-400'
+                                  : isUnknown
+                                    ? 'bg-purple-950/35 border-purple-500/40 text-purple-200 hover:border-purple-400'
+                                    : isOddity
+                                      ? 'bg-cyan-950/30 border-cyan-500/35 text-cyan-200 hover:border-cyan-400'
+                                      : 'bg-slate-900/50 border-transparent text-slate-300 hover:border-slate-600/70'
                         }`}
                       >
                         <span className="truncate">{wp.name.split('//')[0].trim()}</span>
@@ -1161,9 +1276,13 @@ export const GameHud: React.FC<GameHudProps> = ({
                               ? 'text-rose-300'
                               : isPatrol
                                 ? 'text-sky-300'
-                                : isOddity
-                                  ? 'text-cyan-300'
-                                  : 'text-[var(--hud-accent-soft)]'
+                                : isCommercial
+                                  ? 'text-emerald-300'
+                                  : isUnknown
+                                    ? 'text-purple-300'
+                                    : isOddity
+                                      ? 'text-cyan-300'
+                                      : 'text-[var(--hud-accent-soft)]'
                           }`}
                         >
                           {formatDistance(wp.distanceMeters)}
@@ -1220,20 +1339,20 @@ export const GameHud: React.FC<GameHudProps> = ({
             data-testid="radar-canvas"
             className="w-[264px] h-[148px] block"
           />
-          <div className="flex items-center justify-between font-mono-tech text-[9px] tracking-[0.08em] text-[var(--hud-accent-soft)]/80 uppercase mt-0.5 px-0.5 gap-1.5">
+          <div className="flex items-center justify-between font-mono-tech text-[9px] tracking-[0.06em] text-[var(--hud-accent-soft)]/80 uppercase mt-0.5 px-0.5 gap-1.5 whitespace-nowrap">
             <span className="text-sky-400">■ Stn</span>
-            <span className="text-violet-300">● Plnt</span>
-            <span className="text-rose-400">◆ Hostile</span>
-            <span className="text-amber-300">◌ Belt</span>
-            <span className="text-emerald-300">● Ore</span>
+            <span className="text-sky-300">▲ Ptr</span>
+            <span className="text-emerald-300">▭ Cargo</span>
+            <span className="text-rose-400">◆ Host</span>
+            <span className="text-purple-300">◌ Unk</span>
             <span className="text-yellow-300">★ Sun</span>
           </div>
         </div>
       </div>
 
-      {/* Bottom-Left Collapsible Flight Controls Reference */}
-      <div className="fixed z-30 bottom-4 left-4 pointer-events-auto">
-        {showControls ? (
+      {/* Bottom-Left NEXUS Access & Collapsible Flight Controls Reference */}
+      <div className="fixed z-30 bottom-4 left-4 pointer-events-auto flex flex-col items-start gap-2">
+        {showControls && (
           <div
             data-testid="hud-controls-panel"
             className="rounded-lg bg-[#090d16]/85 border hud-panel px-3 py-2.5 w-[296px] max-w-[calc(100vw-2rem)]"
@@ -1271,26 +1390,46 @@ export const GameHud: React.FC<GameHudProps> = ({
               <span className="text-slate-400">Lasers / Stop</span>
               <span>C / F</span>
               <span className="text-slate-400">Auto-Dock / Dock</span>
-              <span>M / H · Esc</span>
-              <span className="text-slate-400">Map / Jump · Menu</span>
+              <span>Tab · M / H · Esc</span>
+              <span className="text-slate-400">NEXUS · Map / Jump</span>
             </div>
           </div>
-        ) : (
+        )}
+
+        <div className="flex items-center gap-2">
           <button
             type="button"
             tabIndex={-1}
-            data-testid="hud-controls-toggle-btn"
-            aria-label="Expand Flight Controls"
-            aria-expanded={false}
+            data-testid="hud-nexus-btn"
+            aria-label="Open NEXUS Terminal (Tab)"
             onClick={(e) => {
               e.currentTarget.blur();
-              setShowControls(true);
+              onToggleNexus();
             }}
-            className="rounded-md px-3 py-1.5 bg-[#090d16]/82 border hud-panel font-mono-tech text-[11px] uppercase tracking-wider text-slate-200 hud-btn-ghost cursor-pointer transition-colors whitespace-nowrap"
+            className="rounded-md px-3 py-1.5 bg-[#090d16]/88 border border-[var(--hud-border-strong)] font-mono-tech text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--hud-accent-soft)] hud-btn-ghost cursor-pointer transition-colors whitespace-nowrap flex items-center gap-1.5"
           >
-            Controls [+]
+            <span className="inline-block w-1.5 h-1.5 bg-emerald-400" />
+            <span>NEXUS</span>
+            <span className="text-[10px] text-slate-400">[TAB]</span>
           </button>
-        )}
+
+          {!showControls && (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="hud-controls-toggle-btn"
+              aria-label="Expand Flight Controls"
+              aria-expanded={false}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setShowControls(true);
+              }}
+              className="rounded-md px-3 py-1.5 bg-[#090d16]/82 border hud-panel font-mono-tech text-[11px] uppercase tracking-wider text-slate-200 hud-btn-ghost cursor-pointer transition-colors whitespace-nowrap"
+            >
+              Controls [+]
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

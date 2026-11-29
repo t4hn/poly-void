@@ -183,7 +183,7 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
   const fuelRangeRadiusPx = Math.min(maxFuel, fuel) * LY_PX;
 
   return (
-    <FadeOverlay open={open} zIndexClass="z-30">
+    <FadeOverlay open={open} zIndexClass={isDocked ? 'z-40' : 'z-30'}>
       <div
         role="dialog"
         aria-label="Galactic Chart"

@@ -73,6 +73,7 @@ interface TradingModalProps {
   onSaveGame: () => void;
   onResetGame: () => void;
   onUndock: () => void;
+  onOpenNexus?: () => void;
 }
 
 function ShipSilhouette({ shipId, active }: { shipId: ShipClassId; active: boolean }) {
@@ -155,6 +156,7 @@ export const TradingModal: React.FC<TradingModalProps> = ({
   onSaveGame,
   onResetGame,
   onUndock,
+  onOpenNexus,
 }) => {
   const [activeTab, setActiveTab] = useState<StationTab>('market');
   const [confirmReset, setConfirmReset] = useState(false);
@@ -307,7 +309,7 @@ export const TradingModal: React.FC<TradingModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-4 sm:gap-5">
+          <div className="flex items-center gap-3 sm:gap-4">
             <div className="text-right">
               <div className="font-mono-tech text-[10px] uppercase tracking-widest text-slate-400">
                 Credits
@@ -319,6 +321,16 @@ export const TradingModal: React.FC<TradingModalProps> = ({
                 {trading.credits.toFixed(1)} Cr
               </div>
             </div>
+            {onOpenNexus && (
+              <button
+                type="button"
+                data-testid="concourse-nexus-btn"
+                onClick={onOpenNexus}
+                className="rounded-md px-3.5 py-2.5 bg-[#090d16] border border-[var(--hud-border-strong)] hud-btn-ghost font-mono-tech text-xs font-semibold uppercase tracking-[0.14em] text-[var(--hud-accent-soft)] cursor-pointer whitespace-nowrap min-h-[40px] transition-colors"
+              >
+                NEXUS [TAB]
+              </button>
+            )}
             <button
               type="button"
               onClick={onUndock}

@@ -44,6 +44,7 @@ const KEYBIND_COLUMNS: ReadonlyArray<{
       { keyLabel: 'J', action: 'Engage / Drop Supercruise' },
       { keyLabel: 'C', action: 'Toggle Auto-Dock' },
       { keyLabel: 'F', action: 'Manual Dock (In Bay)' },
+      { keyLabel: 'Tab', action: 'Open / Close NEXUS Terminal' },
       { keyLabel: 'M', action: 'Open Galaxy Star Map' },
       { keyLabel: 'H', action: 'Hyperspace Jump' },
       { keyLabel: 'V', action: 'Toggle Mouse Steering' },

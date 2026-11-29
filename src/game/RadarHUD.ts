@@ -133,6 +133,12 @@ export class RadarHUD {
       } else if (blip.kind === 'patrol') {
         color = '#38bdf8';
         size = 4.4;
+      } else if (blip.kind === 'commercial') {
+        color = '#34d399';
+        size = 4.5;
+      } else if (blip.kind === 'unknown') {
+        color = '#c084fc';
+        size = 4.6;
       } else if (blip.kind === 'pirate') {
         color = '#f87171';
         size = 4.6;
@@ -221,6 +227,30 @@ export class RadarHUD {
         ctx.strokeStyle = '#e0f2fe';
         ctx.lineWidth = 1;
         ctx.stroke();
+      } else if (blip.kind === 'commercial') {
+        // Cargo/transport twin-container bar marker
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.35)';
+        ctx.fillRect(baseX - 4.5, tipY - 2.6, 9, 5.2);
+        ctx.strokeStyle = '#6ee7b7';
+        ctx.lineWidth = 1.25;
+        ctx.strokeRect(baseX - 4.5, tipY - 2.6, 9, 5.2);
+        ctx.fillStyle = '#fde68a';
+        ctx.fillRect(baseX - 0.8, tipY - 2.6, 1.6, 5.2);
+      } else if (blip.kind === 'unknown') {
+        // Unidentified contact: dashed violet-teal ring with central pip
+        ctx.beginPath();
+        ctx.setLineDash([2.2, 1.8]);
+        ctx.arc(baseX, tipY, size, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(192, 132, 252, 0.18)';
+        ctx.fill();
+        ctx.strokeStyle = '#2dd4bf';
+        ctx.lineWidth = 1.35;
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(baseX, tipY, 1.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#e9d5ff';
+        ctx.fill();
       } else if (blip.kind === 'pirate') {
         ctx.beginPath();
         ctx.moveTo(baseX, tipY - size);
