@@ -28,7 +28,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
           <svg
             viewBox="0 0 380 112"
             className="w-full max-w-[380px] h-auto"
-            aria-label="Coriolis Frontier"
+            aria-label="Poly Void"
           >
             {/* Hexagonal Coriolis Station Emblem */}
             <g transform="translate(46, 56)">
@@ -72,7 +72,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
               letterSpacing="4"
               fontFamily="Space Grotesk, sans-serif"
             >
-              CORIOLIS
+              POLY
             </text>
             <text
               x="106"
@@ -83,7 +83,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
               letterSpacing="8"
               fontFamily="JetBrains Mono, monospace"
             >
-              FRONTIER
+              VOID
             </text>
             <line
               x1="106"

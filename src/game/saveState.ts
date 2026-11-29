@@ -19,8 +19,12 @@ import type {
   VisitedMarketRecord,
 } from './types';
 
-export const SAVE_STORAGE_KEY = 'coriolis_frontier_save_v1';
-export const SETTINGS_STORAGE_KEY = 'coriolis_frontier_settings_v1';
+export const LEGACY_SAVE_STORAGE_KEY = 'coriolis_frontier_save_v1';
+export const LEGACY_SETTINGS_STORAGE_KEY = 'coriolis_frontier_settings_v1';
+export const SAVE_STORAGE_KEY = 'poly_void_save_v1';
+export const SAVE_BACKUP_STORAGE_KEY = 'poly_void_save_backup_v1';
+export const SETTINGS_STORAGE_KEY = 'poly_void_settings_v1';
+export const CURRENT_SAVE_VERSION = 1;
 
 export interface PilotSettings {
   muted: boolean;
@@ -43,7 +47,7 @@ export const DEFAULT_PILOT_SETTINGS: PilotSettings = {
 };
 
 export interface SaveGameData {
-  version: 1;
+  version: number;
   savedAt: number;
   credits: number;
   cargoCapacity: number;
@@ -84,13 +88,103 @@ function getDefaultStorage(): StorageLike | null {
   return null;
 }
 
+export function migrateLegacyStorageKey(
+  storage: StorageLike | null,
+  legacyKey: string,
+  newKey: string
+): void {
+  if (!storage) return;
+  try {
+    const existingNew = storage.getItem(newKey);
+    if (existingNew !== null && existingNew !== '') {
+      return;
+    }
+    const legacyValue = storage.getItem(legacyKey);
+    if (legacyValue === null || legacyValue === '') {
+      return;
+    }
+    storage.setItem(newKey, legacyValue);
+    storage.removeItem(legacyKey);
+  } catch {
+    // ignore missing or blocked storage
+  }
+}
+
+export type SaveMigrationFn = (data: Record<string, unknown>) => Record<string, unknown>;
+export type SaveMigrationsMap = Record<number, SaveMigrationFn>;
+
+export const SAVE_MIGRATIONS: SaveMigrationsMap = {};
+
+export interface SaveMigrationOptions {
+  targetVersion?: number;
+  migrations?: SaveMigrationsMap;
+}
+
+export type SaveCorruptionReason =
+  | 'invalid_json'
+  | 'invalid_payload'
+  | 'invalid_version'
+  | 'missing_migration'
+  | 'migration_failed';
+
+export type RestoreSaveResult =
+  | {
+      status: 'ok';
+      trading: TradingState;
+      system: StarSystem;
+      savedAt: number;
+      migratedFromVersion?: number;
+    }
+  | {
+      status: 'too_new';
+      savedVersion: number;
+      currentVersion: number;
+    }
+  | {
+      status: 'corrupt';
+      reason: Exclude<SaveCorruptionReason, 'invalid_json'>;
+    };
+
+export type LoadSaveResult =
+  | {
+      status: 'ok';
+      trading: TradingState;
+      system: StarSystem;
+      savedAt: number;
+      migratedFromVersion?: number;
+    }
+  | { status: 'empty' }
+  | {
+      status: 'too_new';
+      savedVersion: number;
+      currentVersion: number;
+    }
+  | {
+      status: 'corrupt';
+      reason: SaveCorruptionReason;
+      backedUp: boolean;
+    };
+
+function backupCorruptSave(storage: StorageLike, raw: string): boolean {
+  try {
+    const existingBackup = storage.getItem(SAVE_BACKUP_STORAGE_KEY);
+    if (existingBackup !== null && existingBackup !== '') {
+      return false;
+    }
+    storage.setItem(SAVE_BACKUP_STORAGE_KEY, raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function serializeSaveState(
   trading: TradingState,
   system: StarSystem,
   now = Date.now()
 ): SaveGameData {
   return {
-    version: 1,
+    version: CURRENT_SAVE_VERSION,
     savedAt: now,
     credits: Math.round(trading.credits * 10) / 10,
     cargoCapacity: trading.cargoCapacity,
@@ -141,14 +235,67 @@ function resolveSavedSystem(save: SaveGameData, sector: StarSystem[]): StarSyste
   return sector[0];
 }
 
-export function restoreTradingStateFromSave(
+export function restoreSaveWithStatus(
   raw: unknown,
-  sector: StarSystem[]
-): { trading: TradingState; system: StarSystem; savedAt: number } | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const data = raw as Partial<SaveGameData>;
-  if (data.version !== 1 || typeof data.credits !== 'number' || !Number.isFinite(data.credits)) {
-    return null;
+  sector: StarSystem[],
+  options?: SaveMigrationOptions
+): RestoreSaveResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'corrupt', reason: 'invalid_payload' };
+  }
+
+  const targetVersion = options?.targetVersion ?? CURRENT_SAVE_VERSION;
+  const migrations = options?.migrations ?? SAVE_MIGRATIONS;
+  const rawRecord = raw as Record<string, unknown>;
+  const rawVersion = rawRecord.version;
+
+  if (
+    typeof rawVersion !== 'number' ||
+    !Number.isFinite(rawVersion) ||
+    !Number.isInteger(rawVersion) ||
+    rawVersion < 1
+  ) {
+    return { status: 'corrupt', reason: 'invalid_version' };
+  }
+
+  if (rawVersion > targetVersion) {
+    return {
+      status: 'too_new',
+      savedVersion: rawVersion,
+      currentVersion: targetVersion,
+    };
+  }
+
+  let working: Record<string, unknown> = { ...rawRecord };
+  let currentVersion = rawVersion;
+  while (currentVersion < targetVersion) {
+    const migrate = migrations[currentVersion];
+    if (typeof migrate !== 'function') {
+      return { status: 'corrupt', reason: 'missing_migration' };
+    }
+    let nextObj: Record<string, unknown>;
+    try {
+      nextObj = migrate({ ...working });
+    } catch {
+      return { status: 'corrupt', reason: 'migration_failed' };
+    }
+    if (!nextObj || typeof nextObj !== 'object' || Array.isArray(nextObj)) {
+      return { status: 'corrupt', reason: 'migration_failed' };
+    }
+    const nextVersion =
+      typeof nextObj.version === 'number' &&
+      Number.isFinite(nextObj.version) &&
+      Number.isInteger(nextObj.version) &&
+      nextObj.version > currentVersion
+        ? nextObj.version
+        : currentVersion + 1;
+    working = { ...nextObj, version: nextVersion };
+    currentVersion = nextVersion;
+  }
+
+  const data = working as Partial<SaveGameData>;
+  if (typeof data.credits !== 'number' || !Number.isFinite(data.credits)) {
+    return { status: 'corrupt', reason: 'invalid_payload' };
   }
 
   const system = resolveSavedSystem(data as SaveGameData, sector);
@@ -274,8 +421,10 @@ export function restoreTradingStateFromSave(
   }
 
   return {
+    status: 'ok',
     savedAt: typeof data.savedAt === 'number' ? data.savedAt : Date.now(),
     system,
+    ...(rawVersion < targetVersion ? { migratedFromVersion: rawVersion } : {}),
     trading: {
       credits: Math.max(0, Math.round(data.credits * 10) / 10),
       cargoCapacity,
@@ -304,6 +453,22 @@ export function restoreTradingStateFromSave(
   };
 }
 
+export function restoreTradingStateFromSave(
+  raw: unknown,
+  sector: StarSystem[],
+  options?: SaveMigrationOptions
+): { trading: TradingState; system: StarSystem; savedAt: number } | null {
+  const result = restoreSaveWithStatus(raw, sector, options);
+  if (result.status === 'ok') {
+    return {
+      trading: result.trading,
+      system: result.system,
+      savedAt: result.savedAt,
+    };
+  }
+  return null;
+}
+
 export function saveGameToStorage(
   trading: TradingState,
   system: StarSystem,
@@ -313,30 +478,74 @@ export function saveGameToStorage(
   const payload = serializeSaveState(trading, system);
   try {
     storage.setItem(SAVE_STORAGE_KEY, JSON.stringify(payload));
+    storage.removeItem(LEGACY_SAVE_STORAGE_KEY);
     return payload;
   } catch {
     return null;
   }
 }
 
+export function loadGameResultFromStorage(
+  sector: StarSystem[],
+  storage: StorageLike | null = getDefaultStorage(),
+  options?: SaveMigrationOptions
+): LoadSaveResult {
+  if (!storage) return { status: 'empty' };
+  migrateLegacyStorageKey(storage, LEGACY_SAVE_STORAGE_KEY, SAVE_STORAGE_KEY);
+
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(SAVE_STORAGE_KEY);
+  } catch {
+    return { status: 'empty' };
+  }
+  if (!raw) return { status: 'empty' };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    const backedUp = backupCorruptSave(storage, raw);
+    return { status: 'corrupt', reason: 'invalid_json', backedUp };
+  }
+
+  const restored = restoreSaveWithStatus(parsed, sector, options);
+  if (restored.status === 'ok') {
+    return restored;
+  }
+  if (restored.status === 'too_new') {
+    return restored;
+  }
+
+  const backedUp = backupCorruptSave(storage, raw);
+  return {
+    status: 'corrupt',
+    reason: restored.reason,
+    backedUp,
+  };
+}
+
 export function loadGameFromStorage(
   sector: StarSystem[],
-  storage: StorageLike | null = getDefaultStorage()
+  storage: StorageLike | null = getDefaultStorage(),
+  options?: SaveMigrationOptions
 ): { trading: TradingState; system: StarSystem; savedAt: number } | null {
-  if (!storage) return null;
-  try {
-    const raw = storage.getItem(SAVE_STORAGE_KEY);
-    if (!raw) return null;
-    return restoreTradingStateFromSave(JSON.parse(raw), sector);
-  } catch {
-    return null;
+  const result = loadGameResultFromStorage(sector, storage, options);
+  if (result.status === 'ok') {
+    return {
+      trading: result.trading,
+      system: result.system,
+      savedAt: result.savedAt,
+    };
   }
+  return null;
 }
 
 export function clearSavedGame(storage: StorageLike | null = getDefaultStorage()): void {
   if (!storage) return;
   try {
     storage.removeItem(SAVE_STORAGE_KEY);
+    storage.removeItem(LEGACY_SAVE_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
@@ -380,6 +589,7 @@ export function saveSettingsToStorage(
   if (!storage) return null;
   try {
     storage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(sanitized));
+    storage.removeItem(LEGACY_SETTINGS_STORAGE_KEY);
     return sanitized;
   } catch {
     return null;
@@ -390,6 +600,7 @@ export function loadSettingsFromStorage(
   storage: StorageLike | null = getDefaultStorage()
 ): PilotSettings {
   if (!storage) return { ...DEFAULT_PILOT_SETTINGS };
+  migrateLegacyStorageKey(storage, LEGACY_SETTINGS_STORAGE_KEY, SETTINGS_STORAGE_KEY);
   try {
     const raw = storage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_PILOT_SETTINGS };

@@ -67,9 +67,17 @@ import {
   FUEL_SCOOP_COST,
 } from './trading';
 import {
+  CURRENT_SAVE_VERSION,
   DEFAULT_PILOT_SETTINGS,
+  LEGACY_SAVE_STORAGE_KEY,
+  LEGACY_SETTINGS_STORAGE_KEY,
+  SAVE_BACKUP_STORAGE_KEY,
+  SAVE_STORAGE_KEY,
+  SETTINGS_STORAGE_KEY,
   saveGameToStorage,
   loadGameFromStorage,
+  loadGameResultFromStorage,
+  restoreSaveWithStatus,
   clearSavedGame,
   saveSettingsToStorage,
   loadSettingsFromStorage,
@@ -1573,9 +1581,9 @@ test('shipyard progression supports 4 distinct ship classes with Tech Level / Ec
   assert.equal(restoredPython.trading.maxHull, 360);
 
   // Simulate legacy save missing shipId
-  const rawJson = JSON.parse(mem.get('coriolis_frontier_save_v1')!);
+  const rawJson = JSON.parse(mem.get(SAVE_STORAGE_KEY)!);
   delete rawJson.shipId;
-  mem.set('coriolis_frontier_save_v1', JSON.stringify(rawJson));
+  mem.set(SAVE_STORAGE_KEY, JSON.stringify(rawJson));
   const legacyRestored = loadGameFromStorage(sector, mockStorage)!;
   const legacyCourierCaps = computeShipCapacities('courier', legacyRestored.trading.upgrades);
   assert.equal(legacyRestored.trading.shipId, 'courier');
@@ -1712,9 +1720,9 @@ test('faction standing tiers, approach comms hails, fuel/repair discounts, and s
   assert.equal(restored.trading.factionReputation?.['The Terran Directorate'], 275);
   assert.equal(restored.trading.factionReputation?.['The Veil'], 0);
 
-  const legacyJson = JSON.parse(mem.get('coriolis_frontier_save_v1')!);
+  const legacyJson = JSON.parse(mem.get(SAVE_STORAGE_KEY)!);
   delete legacyJson.factionReputation;
-  mem.set('coriolis_frontier_save_v1', JSON.stringify(legacyJson));
+  mem.set(SAVE_STORAGE_KEY, JSON.stringify(legacyJson));
   const legacyLoaded = loadGameFromStorage(sector, mockStorage)!;
   assert.equal(legacyLoaded.trading.factionReputation?.['The Terran Directorate'], 0);
 });
@@ -2355,6 +2363,278 @@ test('NEXUS 1.0 selectors expose live ship, cargo, navigation, and masked 64-sys
   assert.equal(unvisitedEntry.marketQuotes, null);
   assert.match(unvisitedEntry.anomalyStatusLabel, /UNCHARTED/);
 });
+
+test('localStorage migrates legacy coriolis_frontier keys to poly_void keys safely once', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+  const leesti = sector[1];
+
+  const makeMemStorage = () => {
+    const mem = new Map<string, string>();
+    const storage: StorageLike = {
+      getItem: (k) => mem.get(k) ?? null,
+      setItem: (k, v) => {
+        mem.set(k, v);
+      },
+      removeItem: (k) => {
+        mem.delete(k);
+      },
+    };
+    return { mem, storage };
+  };
+
+  // 1. Migrates legacy save and settings when new keys are absent
+  {
+    const { mem, storage } = makeMemStorage();
+    const legacySave = {
+      version: 1,
+      savedAt: 1700000000000,
+      credits: 425.5,
+      cargoCapacity: 20,
+      cargo: { minerals: 4 },
+      avgCostBasis: {},
+      fuel: 5.5,
+      maxFuel: 7.0,
+      hull: 92,
+      maxHull: 100,
+      upgrades: { cargoBayTier: 0, pulseLaserMk2: false, shieldBooster: false, fuelScoop: false },
+      systemId: leesti.id,
+      systemCoords: { x: leesti.x, y: leesti.y },
+    };
+    const legacySettings = {
+      ...DEFAULT_PILOT_SETTINGS,
+      invertPitch: true,
+      hudTheme: 'amber' as const,
+      volume: 0.5,
+    };
+
+    mem.set(LEGACY_SAVE_STORAGE_KEY, JSON.stringify(legacySave));
+    mem.set(LEGACY_SETTINGS_STORAGE_KEY, JSON.stringify(legacySettings));
+
+    const loadedGame = loadGameFromStorage(sector, storage);
+    assert.ok(loadedGame, 'Expected legacy save to migrate and load');
+    assert.equal(loadedGame.trading.credits, 425.5);
+    assert.equal(loadedGame.system.id, leesti.id);
+    assert.equal(mem.has(LEGACY_SAVE_STORAGE_KEY), false);
+    assert.ok(mem.get(SAVE_STORAGE_KEY));
+
+    const loadedSettings = loadSettingsFromStorage(storage);
+    assert.equal(loadedSettings.invertPitch, true);
+    assert.equal(loadedSettings.hudTheme, 'amber');
+    assert.equal(loadedSettings.volume, 0.5);
+    assert.equal(mem.has(LEGACY_SETTINGS_STORAGE_KEY), false);
+    assert.ok(mem.get(SETTINGS_STORAGE_KEY));
+  }
+
+  // 2. Does NOT overwrite existing poly_void keys if both old and new exist
+  {
+    const { mem, storage } = makeMemStorage();
+    const oldSave = {
+      version: 1,
+      savedAt: 1700000000000,
+      credits: 100,
+      cargoCapacity: 20,
+      cargo: {},
+      avgCostBasis: {},
+      fuel: 7,
+      maxFuel: 7,
+      hull: 100,
+      maxHull: 100,
+      upgrades: { cargoBayTier: 0, pulseLaserMk2: false, shieldBooster: false, fuelScoop: false },
+      systemId: lave.id,
+      systemCoords: { x: lave.x, y: lave.y },
+    };
+    const newSave = {
+      ...oldSave,
+      credits: 999,
+      systemId: leesti.id,
+      systemCoords: { x: leesti.x, y: leesti.y },
+    };
+    mem.set(LEGACY_SAVE_STORAGE_KEY, JSON.stringify(oldSave));
+    mem.set(SAVE_STORAGE_KEY, JSON.stringify(newSave));
+    mem.set(LEGACY_SETTINGS_STORAGE_KEY, JSON.stringify({ ...DEFAULT_PILOT_SETTINGS, hudTheme: 'crimson' }));
+    mem.set(SETTINGS_STORAGE_KEY, JSON.stringify({ ...DEFAULT_PILOT_SETTINGS, hudTheme: 'emerald' }));
+
+    const loadedGame = loadGameFromStorage(sector, storage)!;
+    assert.equal(loadedGame.trading.credits, 999);
+    assert.equal(loadedGame.system.id, leesti.id);
+    assert.ok(mem.get(LEGACY_SAVE_STORAGE_KEY), 'Legacy save untouched when new key already populated');
+
+    const loadedSettings = loadSettingsFromStorage(storage);
+    assert.equal(loadedSettings.hudTheme, 'emerald');
+    assert.ok(mem.get(LEGACY_SETTINGS_STORAGE_KEY));
+  }
+
+  // 3. Handles blocked/throwing storage safely without throwing
+  {
+    const throwingStorage: StorageLike = {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => {
+        throw new Error('SecurityError');
+      },
+      removeItem: () => {
+        throw new Error('SecurityError');
+      },
+    };
+    assert.equal(loadGameFromStorage(sector, throwingStorage), null);
+    assert.deepEqual(loadSettingsFromStorage(throwingStorage), DEFAULT_PILOT_SETTINGS);
+    assert.equal(loadGameFromStorage(sector, null), null);
+    assert.deepEqual(loadSettingsFromStorage(null), DEFAULT_PILOT_SETTINGS);
+  }
+});
+
+test('versioned save pipeline loads v1, runs v1->v2 migration, preserves too-new saves, and backs up corrupt JSON safely', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+  const leesti = sector[1];
+
+  const makeMemStorage = () => {
+    const mem = new Map<string, string>();
+    const storage: StorageLike = {
+      getItem: (k) => mem.get(k) ?? null,
+      setItem: (k, v) => {
+        mem.set(k, v);
+      },
+      removeItem: (k) => {
+        mem.delete(k);
+      },
+    };
+    return { mem, storage };
+  };
+
+  assert.equal(CURRENT_SAVE_VERSION, 1);
+
+  // 1. A v1 save loads cleanly via loadGameResultFromStorage & loadGameFromStorage
+  {
+    const { mem, storage } = makeMemStorage();
+    const initial = {
+      ...createInitialTradingState(lave),
+      credits: 312.5,
+      cargo: { food: 3 },
+      factionReputation: {
+        'The Terran Directorate': 45,
+      },
+    };
+    saveGameToStorage(initial, leesti, storage);
+
+    const result = loadGameResultFromStorage(sector, storage);
+    assert.equal(result.status, 'ok');
+    assert.equal(result.trading.credits, 312.5);
+    assert.equal(result.system.id, leesti.id);
+    assert.equal(result.trading.cargo.food, 3);
+    assert.equal(result.trading.factionReputation?.['The Terran Directorate'], 45);
+    assert.equal(mem.has(SAVE_BACKUP_STORAGE_KEY), false);
+
+    const compat = loadGameFromStorage(sector, storage);
+    assert.ok(compat);
+    assert.equal(compat.trading.credits, 312.5);
+  }
+
+  // 2. Simulated v1 -> v2 migration works end-to-end without changing CURRENT_SAVE_VERSION
+  {
+    const { storage } = makeMemStorage();
+    const initial = {
+      ...createInitialTradingState(lave),
+      credits: 250,
+    };
+    saveGameToStorage(initial, lave, storage);
+
+    const testMigrations = {
+      1: (v1: Record<string, unknown>) => ({
+        ...v1,
+        version: 2,
+        credits: (v1.credits as number) + 150,
+        systemId: leesti.id,
+        systemCoords: { x: leesti.x, y: leesti.y },
+      }),
+    };
+
+    const migrated = loadGameResultFromStorage(sector, storage, {
+      targetVersion: 2,
+      migrations: testMigrations,
+    });
+    assert.equal(migrated.status, 'ok');
+    assert.equal(migrated.migratedFromVersion, 1);
+    assert.equal(migrated.trading.credits, 400);
+    assert.equal(migrated.system.id, leesti.id);
+
+    const compatMigrated = loadGameFromStorage(sector, storage, {
+      targetVersion: 2,
+      migrations: testMigrations,
+    });
+    assert.ok(compatMigrated);
+    assert.equal(compatMigrated.trading.credits, 400);
+    assert.equal(compatMigrated.system.id, leesti.id);
+  }
+
+  // 3. Save with version higher than current is preserved untouched and reported as "too_new"
+  {
+    const { mem, storage } = makeMemStorage();
+    const futurePayload = JSON.stringify({
+      version: CURRENT_SAVE_VERSION + 4,
+      savedAt: 1800000000000,
+      credits: 9999,
+      systemId: leesti.id,
+      systemCoords: { x: leesti.x, y: leesti.y },
+      upgrades: { cargoBayTier: 0, pulseLaserMk2: false, shieldBooster: false, fuelScoop: false },
+    });
+    mem.set(SAVE_STORAGE_KEY, futurePayload);
+
+    const result = loadGameResultFromStorage(sector, storage);
+    assert.equal(result.status, 'too_new');
+    assert.equal(result.savedVersion, CURRENT_SAVE_VERSION + 4);
+    assert.equal(result.currentVersion, CURRENT_SAVE_VERSION);
+    assert.equal(mem.get(SAVE_STORAGE_KEY), futurePayload);
+    assert.equal(mem.has(SAVE_BACKUP_STORAGE_KEY), false);
+
+    // Compatibility loader returns null safely without deleting the future save
+    assert.equal(loadGameFromStorage(sector, storage), null);
+    assert.equal(mem.get(SAVE_STORAGE_KEY), futurePayload);
+  }
+
+  // 4. Missing or non-numeric version is rejected as invalid/corrupt and backed up
+  {
+    const { mem, storage } = makeMemStorage();
+    const missingVer = JSON.stringify({ credits: 500, systemId: lave.id });
+    mem.set(SAVE_STORAGE_KEY, missingVer);
+    const r1 = loadGameResultFromStorage(sector, storage);
+    assert.equal(r1.status, 'corrupt');
+    assert.equal(r1.reason, 'invalid_version');
+    assert.equal(r1.backedUp, true);
+    assert.equal(mem.get(SAVE_BACKUP_STORAGE_KEY), missingVer);
+
+    const stringVer = restoreSaveWithStatus({ version: '1', credits: 500 }, sector);
+    assert.equal(stringVer.status, 'corrupt');
+    assert.equal(stringVer.reason, 'invalid_version');
+  }
+
+  // 5. Corrupted JSON is backed up, does not throw, and existing backup is not overwritten by a second corruption
+  {
+    const { mem, storage } = makeMemStorage();
+    const firstCorrupt = '{"version":1,"credits":100';
+    const secondCorrupt = '<<<totally-broken-second-save>>>';
+
+    mem.set(SAVE_STORAGE_KEY, firstCorrupt);
+    const firstResult = loadGameResultFromStorage(sector, storage);
+    assert.equal(firstResult.status, 'corrupt');
+    assert.equal(firstResult.reason, 'invalid_json');
+    assert.equal(firstResult.backedUp, true);
+    assert.equal(mem.get(SAVE_BACKUP_STORAGE_KEY), firstCorrupt);
+    assert.equal(loadGameFromStorage(sector, storage), null);
+
+    // Second corruption must NOT overwrite the existing backup
+    mem.set(SAVE_STORAGE_KEY, secondCorrupt);
+    const secondResult = loadGameResultFromStorage(sector, storage);
+    assert.equal(secondResult.status, 'corrupt');
+    assert.equal(secondResult.reason, 'invalid_json');
+    assert.equal(secondResult.backedUp, false);
+    assert.equal(mem.get(SAVE_BACKUP_STORAGE_KEY), firstCorrupt);
+    assert.equal(loadGameFromStorage(sector, storage), null);
+  }
+});
+
 
 
 
