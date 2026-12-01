@@ -683,7 +683,7 @@ export default function App() {
           setNexusOpen(false);
           return;
         }
-        if (starMapOpen) {
+        if (starMapOpen && !isTextInputFocused) {
           e.preventDefault();
           setStarMapOpen(false);
           return;

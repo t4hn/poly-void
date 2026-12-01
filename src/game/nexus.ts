@@ -174,6 +174,17 @@ export interface NexusOverviewData {
   };
 }
 
+export type NexusLiveAlertSeverity = 'critical' | 'warning' | 'info';
+
+export interface NexusLiveAlert {
+  severity: NexusLiveAlertSeverity;
+  glyph: '✖' | '▲' | '●';
+  title: string;
+  detail: string;
+  hostileCount: number;
+  nearestHostileMeters: number | null;
+}
+
 export interface NexusEquipmentModuleStatus {
   id: string;
   slotLabel: string;
@@ -494,12 +505,23 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
       nexusOnline: true,
       operationalLabel: hud.isDocked
         ? 'NEXUS KERNEL ONLINE · CONCOURSE UPLINK'
-        : 'NEXUS KERNEL ONLINE · FLIGHT STANDBY',
+        : hud.autoDockActive
+          ? 'NEXUS KERNEL ONLINE · AUTODOCK LIVE'
+          : hud.cruiseActive
+            ? 'NEXUS KERNEL ONLINE · SUPERCRUISE LIVE'
+            : 'NEXUS KERNEL ONLINE · LIVE FLIGHT TELEMETRY',
       links: [
         {
           label: 'Flight Sim',
-          status: hud.isDocked ? 'DOCKED' : 'PAUSED (HOLD)',
-          tone: hud.isDocked ? 'cyan' : 'amber',
+          status: hud.isDocked
+            ? 'DOCKED'
+            : hud.autoDockActive
+              ? 'AUTODOCK LIVE'
+              : hud.cruiseActive
+                ? 'CRUISE LIVE'
+                : 'LIVE COURSE',
+          tone:
+            hud.isDocked || hud.autoDockActive || hud.cruiseActive ? 'cyan' : 'nominal',
         },
         {
           label: 'Cargo Bus',
@@ -900,4 +922,125 @@ export function selectNexusDatabase(params: {
       totalShipClasses: shipClasses.length,
     },
   };
+}
+
+const HAZARD_ALERT_PATTERN =
+  /HULL IMPACT|SHIELD HIT|EVENT HORIZON|GRAVITY WELL|PROXIMITY|COLLISION|THERMAL|INTERDICTION|MASS-LOCK DROP|PIRATE/i;
+
+const CRITICAL_ALERT_PATTERN =
+  /HULL IMPACT|EVENT HORIZON|PROXIMITY|COLLISION|INTERDICTION|PIRATE/i;
+
+/**
+ * Pure selector evaluating live flight alerts and threats while NEXUS is open in space.
+ * Returns null when docked, outside active flight, or when all flight conditions are nominal.
+ */
+export function selectNexusLiveAlert(hud: HudSnapshot): NexusLiveAlert | null {
+  if (hud.isDocked || hud.phase !== 'playing') {
+    return null;
+  }
+
+  const hullPct =
+    hud.maxHull > 0 ? Math.min(100, Math.max(0, Math.round((hud.hull / hud.maxHull) * 100))) : 100;
+  const shieldPct =
+    hud.maxShield > 0
+      ? Math.min(100, Math.max(0, Math.round((hud.shield / hud.maxShield) * 100)))
+      : 100;
+
+  const pirateDistances = [
+    ...hud.waypoints.filter((w) => w.kind === 'pirate').map((w) => w.distanceMeters),
+    ...hud.hostileMarkers.map((m) => m.distanceMeters),
+  ];
+  const hostileCount = Math.max(
+    hud.activePirateCount,
+    hud.waypoints.filter((w) => w.kind === 'pirate').length,
+    hud.hostileMarkers.length
+  );
+  const nearestHostileMeters =
+    pirateDistances.length > 0 ? Math.round(Math.min(...pirateDistances)) : null;
+
+  const hostileSuffix =
+    hostileCount > 0
+      ? nearestHostileMeters !== null
+        ? ` · ${hostileCount} hostile (${nearestHostileMeters} m)`
+        : ` · ${hostileCount} hostile`
+      : '';
+
+  const alertMsg = hud.alertMessage?.trim() ?? '';
+
+  if (hullPct <= 35) {
+    return {
+      severity: 'critical',
+      glyph: '✖',
+      title: 'HULL INTEGRITY CRITICAL',
+      detail: alertMsg
+        ? `${alertMsg} · Hull ${hullPct}%${hostileSuffix}`
+        : `Hull integrity at ${hullPct}% (${Math.round(hud.hull)}/${Math.round(hud.maxHull)})${hostileSuffix}`,
+      hostileCount,
+      nearestHostileMeters,
+    };
+  }
+
+  if (alertMsg && HAZARD_ALERT_PATTERN.test(alertMsg)) {
+    const isCritical = CRITICAL_ALERT_PATTERN.test(alertMsg) || hud.gravityPullPct >= 0.45;
+    return {
+      severity: isCritical ? 'critical' : 'warning',
+      glyph: isCritical ? '✖' : '▲',
+      title: isCritical ? 'CRITICAL FLIGHT ALERT' : 'FLIGHT HAZARD ALERT',
+      detail: `${alertMsg}${hostileSuffix}`,
+      hostileCount,
+      nearestHostileMeters,
+    };
+  }
+
+  if (hostileCount > 0) {
+    const closeCombat =
+      (nearestHostileMeters !== null && nearestHostileMeters <= 1800) || shieldPct < 80;
+    const rangeLabel =
+      nearestHostileMeters !== null ? `Nearest at ${nearestHostileMeters} m` : 'In sector range';
+    return {
+      severity: closeCombat ? 'critical' : 'warning',
+      glyph: closeCombat ? '✖' : '▲',
+      title:
+        hostileCount === 1 ? 'HOSTILE CONTACT DETECTED' : `${hostileCount} HOSTILE CONTACTS DETECTED`,
+      detail: `${rangeLabel} · Shields ${shieldPct}% · Hull ${hullPct}%`,
+      hostileCount,
+      nearestHostileMeters,
+    };
+  }
+
+  if (hud.gravityPullPct >= 0.16) {
+    const severePull = hud.gravityPullPct >= 0.45;
+    return {
+      severity: severePull ? 'critical' : 'warning',
+      glyph: severePull ? '✖' : '▲',
+      title: 'SINGULARITY GRAVITY WELL',
+      detail: `Gravity shear at ${Math.round(hud.gravityPullPct * 100)}% — thrust to maintain escape trajectory`,
+      hostileCount: 0,
+      nearestHostileMeters: null,
+    };
+  }
+
+  if (hud.maxShield > 0 && shieldPct <= 25) {
+    return {
+      severity: 'warning',
+      glyph: '▲',
+      title: 'DEFLECTOR SHIELDS LOW',
+      detail: `Shield charge at ${shieldPct}% (${Math.round(hud.shield)}/${Math.round(hud.maxShield)})`,
+      hostileCount: 0,
+      nearestHostileMeters: null,
+    };
+  }
+
+  if (alertMsg) {
+    return {
+      severity: 'info',
+      glyph: '●',
+      title: 'LIVE TELEMETRY ALERT',
+      detail: alertMsg,
+      hostileCount: 0,
+      nearestHostileMeters: null,
+    };
+  }
+
+  return null;
 }

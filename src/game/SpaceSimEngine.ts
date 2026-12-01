@@ -357,15 +357,8 @@ export class SpaceSimEngine {
   public setNexusOpen(open: boolean): void {
     if (this.nexusOpen === open) return;
     this.nexusOpen = open;
-    if (open) {
-      this.keysHeld.clear();
-      this.resetMouseFlightInput();
-      this.audio.updateThruster(0, false, 0);
-    } else {
-      this.keysHeld.clear();
-      this.resetMouseFlightInput();
-      this.lastTime = performance.now();
-    }
+    this.keysHeld.clear();
+    this.resetMouseFlightInput();
     this.emitHudSnapshot();
   }
 
@@ -1019,6 +1012,16 @@ export class SpaceSimEngine {
 
   private attachInputListeners(): void {
     const onKeyDown = (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null;
+      const isTextInputFocused =
+        targetEl?.tagName === 'INPUT' ||
+        targetEl?.tagName === 'TEXTAREA' ||
+        targetEl?.tagName === 'SELECT' ||
+        Boolean(targetEl?.isContentEditable);
+      if (isTextInputFocused) {
+        return;
+      }
+
       if (this.phase === 'playing' && !this.nexusOpen) {
         this.audio.unlock();
       }
@@ -1056,10 +1059,12 @@ export class SpaceSimEngine {
           this.triggerHyperspaceJump();
         }
       }
+      if (this.starMapOpen) {
+        return;
+      }
       if (
         e.code === 'KeyV' &&
         !e.repeat &&
-        !this.starMapOpen &&
         !this.isDocked &&
         (this.phase === 'playing' || this.phase === 'paused')
       ) {
@@ -1068,13 +1073,12 @@ export class SpaceSimEngine {
       if (
         e.code === 'KeyG' &&
         !e.repeat &&
-        !this.starMapOpen &&
         !this.isDocked &&
         (this.phase === 'playing' || this.phase === 'paused')
       ) {
         this.toggleCameraMode();
       }
-      if (e.code === 'KeyF' && !e.repeat && this.phase === 'playing' && !this.starMapOpen) {
+      if (e.code === 'KeyF' && !e.repeat && this.phase === 'playing') {
         this.triggerManualDockIfReady();
       }
       if (
@@ -1292,10 +1296,6 @@ export class SpaceSimEngine {
   }
 
   private stepSimulation(dt: number): void {
-    if (this.nexusOpen && this.phase !== 'title') {
-      return;
-    }
-
     if (this.phase !== 'paused') {
       this.station.update(dt);
       this.planetSystem.update(dt);

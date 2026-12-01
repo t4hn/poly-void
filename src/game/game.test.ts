@@ -153,6 +153,23 @@ import {
   DEFAULT_TERRITORY_BOUNDS,
 } from './territoryMap';
 import {
+  DEFAULT_MAP_VIEWPORT,
+  type LabelCandidate,
+  MAP_MAX_ZOOM,
+  MAP_MIN_ZOOM,
+  clientToSvgWorld,
+  computeFitRouteViewport,
+  computeFocusViewportForSystem,
+  filterAndRankSearchSystems,
+  getMapViewBox,
+  getZoomCompensatedScale,
+  panMapByClientDelta,
+  selectVisibleSystemLabels,
+  toMapSvgX,
+  toMapSvgY,
+  zoomMapAtWorldPoint,
+} from './mapViewport';
+import {
   PATROL_DESTRUCTION_REP_PENALTY,
   buildPatrolVesselName,
   evaluateSecurityPatrolSpawn,
@@ -176,6 +193,7 @@ import {
   NEXUS_SECTIONS,
   selectNexusCargoManifest,
   selectNexusDatabase,
+  selectNexusLiveAlert,
   selectNexusNavigationIntel,
   selectNexusOverview,
   selectNexusShipDetails,
@@ -2634,6 +2652,282 @@ test('versioned save pipeline loads v1, runs v1->v2 migration, preserves too-new
     assert.equal(loadGameFromStorage(sector, storage), null);
   }
 });
+
+test('mapViewport zoom toward cursor, pan clamping, fit-route, search ranking, and anti-overlap labels work cleanly', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+  const leesti = sector[1];
+
+  // 1. Zoom toward cursor keeps the world coordinate pinned under the same normalized screen point
+  const rect = { left: 0, top: 0, width: 800, height: 600 };
+  const cursorClient = { x: 560, y: 180 };
+  const worldBefore = clientToSvgWorld(cursorClient.x, cursorClient.y, rect, DEFAULT_MAP_VIEWPORT);
+  const zoomed = zoomMapAtWorldPoint(DEFAULT_MAP_VIEWPORT, 2.0, worldBefore.x, worldBefore.y);
+  assert.equal(zoomed.zoom, 2.0);
+  const worldAfter = clientToSvgWorld(cursorClient.x, cursorClient.y, rect, zoomed);
+  assert.ok(Math.abs(worldAfter.x - worldBefore.x) < 1e-6);
+  assert.ok(Math.abs(worldAfter.y - worldBefore.y) < 1e-6);
+
+  // Zooming back to 1 resets to full-sector center, and zoom clamps at MAP_MAX_ZOOM
+  const overZoomed = zoomMapAtWorldPoint(zoomed, 20, worldBefore.x, worldBefore.y);
+  assert.equal(overZoomed.zoom, MAP_MAX_ZOOM);
+  const resetZoomed = zoomMapAtWorldPoint(overZoomed, 0.01, worldBefore.x, worldBefore.y);
+  assert.deepEqual(resetZoomed, DEFAULT_MAP_VIEWPORT);
+  assert.equal(resetZoomed.zoom, MAP_MIN_ZOOM);
+
+  // 2. Panning clamps safely within sector bounds and keeps icons/labels readable
+  const panned = panMapByClientDelta(zoomed, 4000, -4000, rect);
+  assert.ok(panned.centerX >= 38 && panned.centerX <= 682);
+  assert.ok(panned.centerY >= 38 && panned.centerY <= 502);
+  const scales1x = getZoomCompensatedScale(1);
+  const scales4x = getZoomCompensatedScale(4);
+  assert.equal(scales1x.iconScale, 1);
+  assert.equal(scales4x.labelScale, 0.25);
+  assert.ok(scales4x.iconScale > 0.25 && scales4x.iconScale < 0.4);
+
+  // 3. Focus system & Fit route frame target systems properly
+  const focused = computeFocusViewportForSystem(lave, 1, 2.8);
+  assert.equal(focused.zoom, 2.8);
+  assert.ok(Math.abs(focused.centerX - toMapSvgX(lave.x)) < 1e-6);
+  assert.ok(Math.abs(focused.centerY - toMapSvgY(lave.y)) < 1e-6);
+
+  const farSystem = sector.reduce((best, s) =>
+    distanceLY(lave, s) > distanceLY(lave, best) ? s : best
+  );
+  const plan = planMultiHopRoute(lave, farSystem, sector, 7, 7, ['sys-0'], false);
+  if (plan.reachable) {
+    const fitted = computeFitRouteViewport(plan.systems);
+    const vb = getMapViewBox(fitted);
+    for (const s of plan.systems) {
+      const sx = toMapSvgX(s.x);
+      const sy = toMapSvgY(s.y);
+      assert.ok(sx >= vb.x && sx <= vb.x + vb.width, `Route system ${s.name} X outside fitted view`);
+      assert.ok(sy >= vb.y && sy <= vb.y + vb.height, `Route system ${s.name} Y outside fitted view`);
+    }
+  }
+
+  // 4. Search ranks exact/prefix matches before substring matches
+  const laveMatches = filterAndRankSearchSystems(sector, 'lave', leesti, distanceLY);
+  assert.equal(laveMatches[0].id, lave.id);
+
+  // 5. Adaptive label culling hides unimportant outer labels at zoom=1, reveals more at zoom=3, and avoids overlaps
+  const candidates: LabelCandidate[] = sector.map((sys) => {
+    const dist = distanceLY(lave, sys);
+    return {
+      system: sys,
+      sx: toMapSvgX(sys.x),
+      sy: toMapSvgY(sys.y),
+      isCurrent: sys.id === lave.id,
+      isSelected: sys.id === leesti.id,
+      isHovered: false,
+      isOnRoute: false,
+      isNextHop: false,
+      hasContract: false,
+      hasLoggedMarket: sys.id === lave.id,
+      canReach: sys.id !== lave.id && dist <= 7,
+      inMaxRange: dist <= 7,
+      highlightFilteredMatch: false,
+      dimmedByFilter: false,
+      hasExoticDiscovered: false,
+      distLY: dist,
+      maxFuel: 7,
+    };
+  });
+
+  const zoomedOutLabels = selectVisibleSystemLabels(candidates, DEFAULT_MAP_VIEWPORT);
+  assert.ok(zoomedOutLabels.has(lave.id));
+  assert.ok(zoomedOutLabels.has(leesti.id));
+  const farUnlogged = sector.find((s) => distanceLY(lave, s) > 12)!;
+  assert.equal(zoomedOutLabels.has(farUnlogged.id), false);
+
+  const zoomedInLabels = selectVisibleSystemLabels(
+    candidates,
+    computeFocusViewportForSystem(farUnlogged, 3.0, 3.0)
+  );
+  assert.equal(zoomedInLabels.has(farUnlogged.id), true);
+});
+
+test('NEXUS overview reports live flight/autopilot statuses and selectNexusLiveAlert prioritizes threats', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+  const trading = createInitialTradingState(lave);
+
+  const baseHud: HudSnapshot = {
+    phase: 'playing',
+    isDocked: false,
+    speedMps: 140,
+    maxSpeedMps: 215,
+    throttle: 0.65,
+    cruiseActive: false,
+    canEngageCruise: true,
+    massLockBodyName: null,
+    hull: 90,
+    maxHull: 100,
+    shield: 100,
+    maxShield: 100,
+    weaponHeat: 0,
+    credits: trading.credits,
+    cargoUsed: 0,
+    cargoCapacity: trading.cargoCapacity,
+    fuel: trading.fuel,
+    maxFuel: trading.maxFuel,
+    currentSystemId: lave.id,
+    currentSystemName: lave.name,
+    currentSystemEconomy: lave.economy,
+    currentSystemSecurity: lave.securityLevel,
+    currentSystemFaction: lave.faction,
+    currentStationArchetype: lave.stationArchetype,
+    currentStationName: lave.stationName,
+    currentStellarClass: lave.stellarClass,
+    currentAnomalyType: lave.anomalyType,
+    currentAnomalyName: lave.anomalyName ?? null,
+    gravityPullPct: 0,
+    selectedJumpSystemName: null,
+    selectedJumpDistanceLY: null,
+    canJumpSelected: false,
+    autoDockActive: false,
+    canAutoDock: false,
+    hyperspaceCountdown: null,
+    hyperspaceFlash: 0,
+    isScoopingFuel: false,
+    sunDistanceMeters: 30000,
+    shipId: 'courier',
+    shipName: 'Kestrel Courier',
+    upgrades: trading.upgrades,
+    asteroidsCleared: 0,
+    pirateKills: 0,
+    combatRank: 'Harmless',
+    activePirateCount: 0,
+    activePatrolCount: 0,
+    activeCommercialCount: 0,
+    hostileMarkers: [],
+    distanceFlownKm: 4.2,
+    invertPitch: false,
+    mouseSteerEnabled: true,
+    mouseSteerActive: false,
+    gimbalLocked: false,
+    cameraMode: 'cockpit',
+    muted: false,
+    volume: 0.7,
+    voiceEnabled: true,
+    target: null,
+    waypoints: [],
+    lockedWaypointId: 'station-bay',
+    docking: {
+      distanceMeters: 2000,
+      speedMps: 140,
+      lateralOffset: 0,
+      facingAngleDeg: 0,
+      corridorAngleDeg: 0,
+      isSpeedSafe: false,
+      isCorridorAligned: false,
+      isOrientationAligned: false,
+      isReadyToDock: false,
+      isInsideBay: false,
+      statusLabel: 'APPROACH',
+    },
+    alertMessage: null,
+    activeContracts: [],
+  };
+
+  // Nominal open flight returns null alert and LIVE COURSE status
+  assert.equal(selectNexusLiveAlert(baseHud), null);
+  const liveOverview = selectNexusOverview({
+    hud: baseHud,
+    trading,
+    systems: sector,
+    currentSystem: lave,
+    selectedMapSystem: null,
+    routeDestSystem: null,
+    activeRoutePlan: null,
+  });
+  assert.equal(liveOverview.systemStatus.links[0].status, 'LIVE COURSE');
+
+  // Auto-Dock & Supercruise report active live modes
+  const autoDockOverview = selectNexusOverview({
+    hud: { ...baseHud, autoDockActive: true },
+    trading,
+    systems: sector,
+    currentSystem: lave,
+    selectedMapSystem: null,
+    routeDestSystem: null,
+    activeRoutePlan: null,
+  });
+  assert.equal(autoDockOverview.systemStatus.links[0].status, 'AUTODOCK LIVE');
+
+  const cruiseOverview = selectNexusOverview({
+    hud: { ...baseHud, cruiseActive: true },
+    trading,
+    systems: sector,
+    currentSystem: lave,
+    selectedMapSystem: null,
+    routeDestSystem: null,
+    activeRoutePlan: null,
+  });
+  assert.equal(cruiseOverview.systemStatus.links[0].status, 'CRUISE LIVE');
+
+  // Docked state suppresses flight alerts
+  assert.equal(
+    selectNexusLiveAlert({
+      ...baseHud,
+      isDocked: true,
+      phase: 'paused',
+      hull: 20,
+      activePirateCount: 2,
+    }),
+    null
+  );
+
+  // Off-screen hostile pirate detected via waypoints + activePirateCount
+  const pirateAlert = selectNexusLiveAlert({
+    ...baseHud,
+    activePirateCount: 1,
+    waypoints: [
+      {
+        id: 'pirate-1',
+        name: 'Viper Raider',
+        kind: 'pirate',
+        distanceMeters: 1420,
+        subtitle: 'Hostile',
+      },
+    ],
+  });
+  assert.ok(pirateAlert);
+  assert.equal(pirateAlert.severity, 'critical');
+  assert.equal(pirateAlert.hostileCount, 1);
+  assert.equal(pirateAlert.nearestHostileMeters, 1420);
+
+  // Critical hull overrides all lower warnings
+  const hullAlert = selectNexusLiveAlert({
+    ...baseHud,
+    hull: 28,
+    maxHull: 100,
+    alertMessage: 'SHIELD HIT -12',
+    gravityPullPct: 0.3,
+  });
+  assert.ok(hullAlert);
+  assert.equal(hullAlert.severity, 'critical');
+  assert.match(hullAlert.title, /HULL INTEGRITY CRITICAL/);
+
+  // Gravity well pull surfaces warning
+  const gravAlert = selectNexusLiveAlert({
+    ...baseHud,
+    gravityPullPct: 0.25,
+  });
+  assert.ok(gravAlert);
+  assert.equal(gravAlert.severity, 'warning');
+  assert.match(gravAlert.title, /GRAVITY WELL/);
+
+  // Informational alert surfaces as info
+  const infoAlert = selectNexusLiveAlert({
+    ...baseHud,
+    alertMessage: 'SCOOPED 1t MINERALS',
+  });
+  assert.ok(infoAlert);
+  assert.equal(infoAlert.severity, 'info');
+});
+
+
 
 
 

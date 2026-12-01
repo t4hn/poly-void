@@ -4,6 +4,7 @@ import {
   NEXUS_SECTIONS,
   selectNexusCargoManifest,
   selectNexusDatabase,
+  selectNexusLiveAlert,
   selectNexusNavigationIntel,
   selectNexusOverview,
   selectNexusShipDetails,
@@ -189,6 +190,7 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
     () => selectNexusDatabase({ systems, currentSystem, trading }),
     [systems, currentSystem, trading]
   );
+  const liveAlert = useMemo(() => selectNexusLiveAlert(hud), [hud]);
 
   const filteredSystems = useMemo(() => {
     const q = sysSearch.trim().toLowerCase();
@@ -244,28 +246,94 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
               </div>
               <div className="font-mono-tech text-[11px] text-slate-300 mt-0.5 truncate">
                 {overview.vesselInfo.shipName} · {overview.systemInfo.systemName} ·{' '}
-                <span className={hud.isDocked ? 'text-cyan-300' : 'text-amber-300'}>
-                  {hud.isDocked ? 'DOCKED CONCOURSE' : 'IN FLIGHT // SIMULATION PAUSED'}
+                <span
+                  className={
+                    hud.isDocked || hud.autoDockActive || hud.cruiseActive
+                      ? 'text-cyan-300'
+                      : 'text-emerald-300'
+                  }
+                >
+                  {hud.isDocked
+                    ? 'DOCKED CONCOURSE'
+                    : hud.autoDockActive
+                      ? 'IN FLIGHT // AUTODOCK LIVE'
+                      : hud.cruiseActive
+                        ? 'IN FLIGHT // SUPERCRUISE LIVE'
+                        : 'IN FLIGHT // LIVE TELEMETRY'}
                 </span>
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            <div className="hidden md:flex items-center gap-2 rounded border border-emerald-500/35 bg-[#070a0f] px-2.5 py-1 font-mono-tech text-[10px] uppercase tracking-wider text-emerald-300">
-              <span className="w-1.5 h-1.5 bg-emerald-400" />
-              <span>NEXUS ONLINE</span>
+            <div className="hidden md:flex items-center gap-1.5 rounded border border-emerald-500/35 bg-[#070a0f] px-2.5 py-1 font-mono-tech text-[10px] uppercase tracking-wider text-emerald-300 whitespace-nowrap">
+              <span aria-hidden="true">●</span>
+              <span>NEXUS LIVE</span>
             </div>
             <button
               type="button"
               data-testid="nexus-close-btn"
               onClick={onClose}
-              className="rounded px-3.5 py-1.5 bg-[#070a0f] border border-[var(--hud-border-strong)] hud-btn-ghost font-mono-tech text-xs font-semibold uppercase tracking-[0.16em] text-[var(--hud-accent-bright)] cursor-pointer transition-colors"
+              className="rounded px-3.5 py-1.5 bg-[#070a0f] border border-[var(--hud-border-strong)] hud-btn-ghost font-mono-tech text-xs font-semibold uppercase tracking-[0.16em] text-[var(--hud-accent-bright)] cursor-pointer transition-colors whitespace-nowrap"
             >
               Close [Tab / Esc]
             </button>
           </div>
         </header>
+
+        {/* Live Flight Alert & Threat Banner (visible whenever hazards/threats occur in open space) */}
+        {liveAlert && (
+          <div
+            role="status"
+            aria-live="polite"
+            data-testid="nexus-live-alert"
+            className={`shrink-0 px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2.5 font-mono-tech text-xs ${
+              liveAlert.severity === 'critical'
+                ? 'bg-[#170b0f] border-rose-500/50 text-rose-200'
+                : liveAlert.severity === 'warning'
+                  ? 'bg-[#171209] border-amber-500/45 text-amber-200'
+                  : 'bg-[#09131c] border-cyan-500/40 text-cyan-200'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+              <span
+                className={`font-semibold uppercase tracking-wider whitespace-nowrap shrink-0 ${
+                  liveAlert.severity === 'critical'
+                    ? 'text-rose-300'
+                    : liveAlert.severity === 'warning'
+                      ? 'text-amber-300'
+                      : 'text-cyan-300'
+                }`}
+              >
+                {liveAlert.glyph} {liveAlert.title}
+              </span>
+              <span className="text-slate-500 shrink-0" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-slate-100 truncate tabular-nums">{liveAlert.detail}</span>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <span className="hidden sm:inline text-[11px] text-slate-300 tabular-nums whitespace-nowrap">
+                SPD {overview.vesselStatus.speedMps} m/s · SHD {overview.vesselStatus.shieldPct}% · HULL{' '}
+                {overview.vesselStatus.hullPct}%
+              </span>
+              {(liveAlert.severity === 'critical' || liveAlert.severity === 'warning') && (
+                <button
+                  type="button"
+                  data-testid="nexus-alert-cockpit-btn"
+                  onClick={onClose}
+                  className={`rounded px-2.5 py-1 border text-[11px] font-semibold uppercase tracking-wider cursor-pointer transition-colors whitespace-nowrap ${
+                    liveAlert.severity === 'critical'
+                      ? 'bg-[#0b0709] border-rose-400/60 text-rose-200 hover:bg-rose-950/60'
+                      : 'bg-[#0b0907] border-amber-400/60 text-amber-200 hover:bg-amber-950/60'
+                  }`}
+                >
+                  Return to Cockpit [Tab]
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Main Workspace: Persistent Navigation Rail + Active Section View */}
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
