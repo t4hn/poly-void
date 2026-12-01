@@ -340,6 +340,55 @@ export class AudioEngine {
     src.stop(now + (heavy ? 0.38 : 0.16));
   }
 
+  public playDebrisCrunch(intensity = 0.6, vaporize = false): void {
+    if (this.muted || !this.ctx || !this.masterGain || !this.noiseBuffer) return;
+    const now = this.ctx.currentTime;
+    const clamped = Math.max(0.15, Math.min(1, intensity));
+    const jitter = 0.9 + Math.random() * 0.2;
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = vaporize ? 'bandpass' : 'lowpass';
+    if (vaporize) {
+      filter.frequency.setValueAtTime(1600 * jitter, now);
+      filter.frequency.exponentialRampToValueAtTime(340, now + 0.09);
+      filter.Q.value = 1.4;
+    } else {
+      filter.frequency.setValueAtTime((620 + clamped * 320) * jitter, now);
+      filter.frequency.exponentialRampToValueAtTime(140, now + 0.14);
+    }
+
+    const gain = this.ctx.createGain();
+    const peakGain = vaporize ? 0.085 : 0.09 + clamped * 0.11;
+    const dur = vaporize ? 0.095 : 0.145;
+    gain.gain.setValueAtTime(peakGain, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    this.scheduleCleanup(src, [src, filter, gain]);
+    src.start(now);
+    src.stop(now + dur + 0.015);
+
+    if (!vaporize) {
+      const thud = this.ctx.createOscillator();
+      const thudGain = this.ctx.createGain();
+      thud.type = 'triangle';
+      thud.frequency.setValueAtTime((105 + clamped * 25) * jitter, now);
+      thud.frequency.exponentialRampToValueAtTime(44, now + 0.09);
+      thudGain.gain.setValueAtTime(0.045 + clamped * 0.05, now);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.095);
+      thud.connect(thudGain);
+      thudGain.connect(this.masterGain);
+      this.scheduleCleanup(thud, [thud, thudGain]);
+      thud.start(now);
+      thud.stop(now + 0.105);
+    }
+  }
+
   public playExplosion(): void {
     if (this.muted || !this.ctx || !this.masterGain || !this.noiseBuffer) return;
     const now = this.ctx.currentTime;

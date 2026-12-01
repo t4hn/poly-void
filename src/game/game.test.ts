@@ -24,13 +24,17 @@ import { computeSystemAsteroidStyle } from './AsteroidField';
 import { AMBIENT_METEOR_POOL_SIZE } from './ParticleField';
 import {
   BASE_CAMERA_FOV,
+  DEBRIS_DAMAGE_TUNING,
+  NEAR_DUST_TUNING,
   STAR_LAYER_PARALLAX,
   VISUAL_QUALITY_CONFIGS,
   computeHighSpeedCameraEffects,
   computeLandmarkCueOpacityAndScale,
+  computeNearDustParams,
   computeStarLayerOffset,
   computeSystemBackdropPalette,
   detectDefaultVisualQuality,
+  evaluateDebrisContact,
 } from './spaceDepth';
 import {
   SYSTEM_ARRIVAL_MAX_RADIUS_M,
@@ -3071,6 +3075,134 @@ test('high-speed FOV widening and sway respond to speed/cruise/jump and respect 
   assert.equal(reduced.swayRoll, 0);
   assert.equal(reduced.chaseLateral, 0);
   assert.equal(reduced.chaseVertical, 0);
+});
+
+test('near space dust streaks stay nearly invisible at rest, fade in smoothly with speed, and peak in cruise/jump', () => {
+  assert.equal(VISUAL_QUALITY_CONFIGS.low.nearDustCount, 56);
+  assert.equal(VISUAL_QUALITY_CONFIGS.medium.nearDustCount, 96);
+  assert.equal(VISUAL_QUALITY_CONFIGS.high.nearDustCount, 130);
+
+  const stationary = computeNearDustParams(0, 0, 0);
+  assert.ok(stationary.opacity <= 0.02, 'Stationary dust should be nearly invisible');
+  assert.equal(stationary.streakLength, NEAR_DUST_TUNING.stationaryLengthMeters);
+
+  const slowDrift = computeNearDustParams(45, 0, 0);
+  const normalTop = computeNearDustParams(220, 0, 0);
+  assert.ok(slowDrift.opacity > stationary.opacity && slowDrift.opacity < normalTop.opacity);
+  assert.ok(normalTop.opacity <= 0.18, 'Normal flight dust should stay dim and unobtrusive');
+  assert.ok(normalTop.streakLength <= 6.5, 'Normal flight dust streaks should stay short');
+
+  const cruise = computeNearDustParams(220, 1, 0);
+  const jump = computeNearDustParams(220, 0, 1);
+  assert.ok(cruise.opacity >= 0.75 && cruise.streakLength >= 45);
+  assert.ok(jump.opacity >= 0.75 && jump.streakLength >= 49);
+});
+
+test('mid-distance debris contact scales damage by speed, stays non-lethal, and honors cooldown', () => {
+  const base = {
+    cruiseActive: false,
+    autoDockActive: false,
+    isDocked: false,
+    inDockingApproach: false,
+    stationDistanceM: 4000,
+    rockCooldownRemainingSec: 0,
+    currentShield: 100,
+    currentHull: 100,
+    reducedMotion: false,
+  };
+
+  // Slow drift -> 0 damage, rock still shatters
+  const slowDrift = evaluateDebrisContact({ ...base, speedMps: 18 });
+  assert.equal(slowDrift.canTrigger, true);
+  assert.equal(slowDrift.shatterRock, true);
+  assert.equal(slowDrift.damage, 0);
+  assert.ok(slowDrift.cameraTrauma > 0);
+
+  // Mid & top normal speed -> minor increasing damage capped at 6
+  const midFlight = evaluateDebrisContact({ ...base, speedMps: 120 });
+  const topNormal = evaluateDebrisContact({ ...base, speedMps: 240 });
+  assert.ok(midFlight.damage >= 1 && midFlight.damage < topNormal.damage);
+  assert.equal(topNormal.damage, DEBRIS_DAMAGE_TUNING.maxImpactDamage);
+  assert.ok(topNormal.cameraTrauma > slowDrift.cameraTrauma);
+
+  // Non-lethal guard: rocks never reduce hull below 1 even when shields are down and hull is low
+  const lowHull = evaluateDebrisContact({
+    ...base,
+    speedMps: 240,
+    currentShield: 0,
+    currentHull: 3,
+  });
+  assert.equal(lowHull.damage, 2, 'Should leave at least 1 hull remaining');
+
+  const criticalHull = evaluateDebrisContact({
+    ...base,
+    speedMps: 240,
+    currentShield: 0,
+    currentHull: 1,
+  });
+  assert.equal(criticalHull.damage, 0, 'Must never kill ship when hull is already 1');
+
+  // Per-rock cooldown prevents repeated hits
+  const cooling = evaluateDebrisContact({
+    ...base,
+    speedMps: 240,
+    rockCooldownRemainingSec: 0.75,
+  });
+  assert.equal(cooling.canTrigger, false);
+  assert.equal(cooling.shatterRock, false);
+  assert.equal(cooling.damage, 0);
+
+  // Reduced motion disables camera shake trauma
+  const reduced = evaluateDebrisContact({
+    ...base,
+    speedMps: 240,
+    reducedMotion: true,
+  });
+  assert.equal(reduced.damage, DEBRIS_DAMAGE_TUNING.maxImpactDamage);
+  assert.equal(reduced.cameraTrauma, 0);
+});
+
+test('mid-distance debris vaporizes harmlessly in Cruise Drive and shatters safely during docking or near stations', () => {
+  const base = {
+    speedMps: 220,
+    cruiseActive: false,
+    autoDockActive: false,
+    isDocked: false,
+    inDockingApproach: false,
+    stationDistanceM: 4000,
+    rockCooldownRemainingSec: 0,
+    currentShield: 100,
+    currentHull: 100,
+    reducedMotion: false,
+  };
+
+  // Cruise Drive vaporizes harmlessly even at 3840 m/s
+  const cruise = evaluateDebrisContact({
+    ...base,
+    speedMps: 3840,
+    cruiseActive: true,
+  });
+  assert.equal(cruise.canTrigger, true);
+  assert.equal(cruise.shatterRock, true);
+  assert.equal(cruise.vaporizeEffect, true);
+  assert.equal(cruise.damage, 0);
+  assert.equal(cruise.cameraTrauma, 0);
+
+  // Auto-docking, docking approach, and station perimeter are all damage-free
+  const autoDock = evaluateDebrisContact({ ...base, autoDockActive: true });
+  const approach = evaluateDebrisContact({ ...base, inDockingApproach: true });
+  const nearStation = evaluateDebrisContact({
+    ...base,
+    stationDistanceM: DEBRIS_DAMAGE_TUNING.stationSafeRadiusM,
+  });
+
+  for (const safeCase of [autoDock, approach, nearStation]) {
+    assert.equal(safeCase.canTrigger, true);
+    assert.equal(safeCase.shatterRock, true);
+    assert.equal(safeCase.vaporizeEffect, false);
+    assert.equal(safeCase.damage, 0);
+    assert.equal(safeCase.cameraTrauma, 0);
+  }
 });
 
 

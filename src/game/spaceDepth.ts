@@ -27,7 +27,7 @@ export const VISUAL_QUALITY_CONFIGS: Record<VisualQuality, VisualQualityConfig> 
   low: {
     id: 'low',
     label: 'Low',
-    nearDustCount: 120,
+    nearDustCount: 56,
     midDebrisCount: 16,
     midMoteNearCount: 70,
     midMoteFarCount: 0,
@@ -40,7 +40,7 @@ export const VISUAL_QUALITY_CONFIGS: Record<VisualQuality, VisualQualityConfig> 
   medium: {
     id: 'medium',
     label: 'Medium',
-    nearDustCount: 200,
+    nearDustCount: 96,
     midDebrisCount: 38,
     midMoteNearCount: 140,
     midMoteFarCount: 90,
@@ -53,7 +53,7 @@ export const VISUAL_QUALITY_CONFIGS: Record<VisualQuality, VisualQualityConfig> 
   high: {
     id: 'high',
     label: 'High',
-    nearDustCount: 260,
+    nearDustCount: 130,
     midDebrisCount: 64,
     midMoteNearCount: 220,
     midMoteFarCount: 160,
@@ -326,3 +326,184 @@ export function computeHighSpeedCameraEffects(
     chaseVertical,
   };
 }
+
+export const NEAR_DUST_TUNING = {
+  fadeStartSpeedMps: 6,
+  fadeFullSpeedMps: 160,
+  stationaryOpacity: 0.012,
+  normalMaxOpacity: 0.15,
+  cruiseMaxOpacity: 0.8,
+  stationaryLengthMeters: 0.15,
+  normalLengthPerMps: 0.028,
+  normalMaxLengthMeters: 6.5,
+  cruiseBonusLengthMeters: 44,
+  warpBonusLengthMeters: 48,
+  baseColorHex: 0x6b9bb5,
+  cruiseColorHex: 0x38bdf8,
+} as const;
+
+export interface NearDustParams {
+  streakLength: number;
+  opacity: number;
+  colorBlend: number;
+}
+
+export function computeNearDustParams(
+  speedMps: number,
+  cruiseBoost: number,
+  warpBoost: number,
+  out: NearDustParams = { streakLength: 0, opacity: 0, colorBlend: 0 }
+): NearDustParams {
+  const safeSpeed = Math.max(0, speedMps);
+  const cruise = Math.max(0, Math.min(1, cruiseBoost));
+  const warp = Math.max(0, Math.min(1, warpBoost));
+  const driveBoost = Math.max(cruise, warp);
+
+  const fadeSpan = Math.max(
+    1,
+    NEAR_DUST_TUNING.fadeFullSpeedMps - NEAR_DUST_TUNING.fadeStartSpeedMps
+  );
+  const t = Math.max(
+    0,
+    Math.min(1, (safeSpeed - NEAR_DUST_TUNING.fadeStartSpeedMps) / fadeSpan)
+  );
+  const speedFade = t * t * (3 - 2 * t);
+
+  const normalOpacity =
+    NEAR_DUST_TUNING.stationaryOpacity +
+    (NEAR_DUST_TUNING.normalMaxOpacity - NEAR_DUST_TUNING.stationaryOpacity) * speedFade;
+  out.opacity =
+    normalOpacity + (NEAR_DUST_TUNING.cruiseMaxOpacity - normalOpacity) * driveBoost;
+
+  const normalStreak = Math.max(
+    NEAR_DUST_TUNING.stationaryLengthMeters,
+    Math.min(
+      NEAR_DUST_TUNING.normalMaxLengthMeters,
+      safeSpeed * NEAR_DUST_TUNING.normalLengthPerMps
+    )
+  );
+  out.streakLength =
+    normalStreak +
+    cruise * NEAR_DUST_TUNING.cruiseBonusLengthMeters +
+    warp * NEAR_DUST_TUNING.warpBonusLengthMeters;
+
+  out.colorBlend = driveBoost;
+  return out;
+}
+
+export const DEBRIS_CONTACT_SHIP_RADIUS_M = 5.5;
+export const DEBRIS_HIT_COOLDOWN_SEC = 1.5;
+export const DEBRIS_STATION_SAFE_RADIUS_M = 900;
+
+export const DEBRIS_DAMAGE_TUNING = {
+  noDamageSpeedMps: 25,
+  maxScaleSpeedMps: 240,
+  minImpactDamage: 1,
+  maxImpactDamage: 6,
+  hitCooldownSec: DEBRIS_HIT_COOLDOWN_SEC,
+  stationSafeRadiusM: DEBRIS_STATION_SAFE_RADIUS_M,
+  shipRadiusM: DEBRIS_CONTACT_SHIP_RADIUS_M,
+} as const;
+
+export interface DebrisContactInputs {
+  speedMps: number;
+  cruiseActive: boolean;
+  autoDockActive: boolean;
+  isDocked: boolean;
+  inDockingApproach: boolean;
+  stationDistanceM: number;
+  rockCooldownRemainingSec: number;
+  currentShield: number;
+  currentHull: number;
+  reducedMotion?: boolean;
+}
+
+export interface DebrisContactResult {
+  canTrigger: boolean;
+  shatterRock: boolean;
+  damage: number;
+  vaporizeEffect: boolean;
+  cameraTrauma: number;
+}
+
+export function evaluateDebrisContact(
+  inputs: DebrisContactInputs,
+  out: DebrisContactResult = {
+    canTrigger: false,
+    shatterRock: false,
+    damage: 0,
+    vaporizeEffect: false,
+    cameraTrauma: 0,
+  }
+): DebrisContactResult {
+  if (inputs.rockCooldownRemainingSec > 0) {
+    out.canTrigger = false;
+    out.shatterRock = false;
+    out.damage = 0;
+    out.vaporizeEffect = false;
+    out.cameraTrauma = 0;
+    return out;
+  }
+
+  out.canTrigger = true;
+  out.shatterRock = true;
+
+  if (inputs.cruiseActive) {
+    out.damage = 0;
+    out.vaporizeEffect = true;
+    out.cameraTrauma = 0;
+    return out;
+  }
+
+  const isSafeStationZone =
+    inputs.isDocked ||
+    inputs.autoDockActive ||
+    inputs.inDockingApproach ||
+    inputs.stationDistanceM <= DEBRIS_DAMAGE_TUNING.stationSafeRadiusM;
+
+  if (isSafeStationZone) {
+    out.damage = 0;
+    out.vaporizeEffect = false;
+    out.cameraTrauma = 0;
+    return out;
+  }
+
+  const safeSpeed = Math.max(0, inputs.speedMps);
+  let rawDamage = 0;
+  if (safeSpeed > DEBRIS_DAMAGE_TUNING.noDamageSpeedMps) {
+    const span = Math.max(
+      1,
+      DEBRIS_DAMAGE_TUNING.maxScaleSpeedMps - DEBRIS_DAMAGE_TUNING.noDamageSpeedMps
+    );
+    const t = Math.max(
+      0,
+      Math.min(1, (safeSpeed - DEBRIS_DAMAGE_TUNING.noDamageSpeedMps) / span)
+    );
+    rawDamage = Math.round(
+      DEBRIS_DAMAGE_TUNING.minImpactDamage +
+        t * (DEBRIS_DAMAGE_TUNING.maxImpactDamage - DEBRIS_DAMAGE_TUNING.minImpactDamage)
+    );
+  }
+
+  // Rocks at normal speeds must never destroy the ship on their own: keep hull >= 1
+  const nonLethalPool = Math.floor(
+    Math.max(0, Math.max(0, inputs.currentShield) + Math.max(0, inputs.currentHull - 1))
+  );
+  const damage = Math.min(rawDamage, nonLethalPool);
+
+  out.damage = damage;
+  out.vaporizeEffect = false;
+
+  if (inputs.reducedMotion) {
+    out.cameraTrauma = 0;
+  } else if (damage <= 0) {
+    out.cameraTrauma = 0.06;
+  } else {
+    out.cameraTrauma =
+      0.12 + Math.min(0.16, (damage / DEBRIS_DAMAGE_TUNING.maxImpactDamage) * 0.16);
+  }
+
+  return out;
+}
+
+

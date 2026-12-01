@@ -1,15 +1,19 @@
 import * as THREE from 'three';
 import { createSunCoronaTexture } from './LowPolyHelpers';
 import {
+  computeNearDustParams,
   computeStarLayerOffset,
   computeSystemBackdropPalette,
+  DEBRIS_HIT_COOLDOWN_SEC,
   getVisualQualityConfig,
+  NEAR_DUST_TUNING,
   STAR_LAYER_PARALLAX,
   STAR_LAYER_RADII,
+  type NearDustParams,
 } from './spaceDepth';
 import type { StarSystem, VisualQuality } from './types';
 
-const MAX_DUST_COUNT = 260;
+const MAX_DUST_COUNT = 130;
 const DUST_BOX_SIZE = 220;
 const DUST_HALF = DUST_BOX_SIZE / 2;
 
@@ -56,6 +60,24 @@ interface BurstParticle {
   color: THREE.Color;
 }
 
+export interface MidDebrisContact {
+  index: number;
+  wx: number;
+  wy: number;
+  wz: number;
+  radius: number;
+  colorHex: number;
+  cooldownRemainingSec: number;
+}
+
+export interface MidDebrisLaserHit {
+  wx: number;
+  wy: number;
+  wz: number;
+  radius: number;
+  colorHex: number;
+}
+
 interface MidDebrisSeed {
   ox: number;
   oy: number;
@@ -69,6 +91,15 @@ interface MidDebrisSeed {
   spinX: number;
   spinY: number;
   scale: number;
+  radius: number;
+  colorHex: number;
+  destroyed: boolean;
+  respawnTimer: number;
+  hitCooldown: number;
+  wx: number;
+  wy: number;
+  wz: number;
+  visible: boolean;
 }
 
 interface StarLayerRuntime {
@@ -327,6 +358,36 @@ function createStarStreaksMaterial(): THREE.ShaderMaterial {
   });
 }
 
+function createNearDustMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(NEAR_DUST_TUNING.baseColorHex) },
+      uOpacity: { value: NEAR_DUST_TUNING.stationaryOpacity },
+    },
+    vertexShader: /* glsl */ `
+      attribute float aTailFlag;
+      varying float vTailAlpha;
+
+      void main() {
+        // Taper from pinpoint head toward whisper-faint tail so streaks read thinner
+        vTailAlpha = mix(0.85, 0.04, aTailFlag);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying float vTailAlpha;
+
+      void main() {
+        gl_FragColor = vec4(uColor, uOpacity * vTailAlpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+  });
+}
+
 function createWrappingMoteMaterial(
   boxSize: number,
   pointSize: number,
@@ -466,9 +527,10 @@ export class ParticleField {
   private readonly blackHoleDiskMesh: THREE.Mesh;
   private readonly blackHoleOuterDiskMesh: THREE.Mesh;
   private readonly pulsarBeamAxis: THREE.Group;
-  private readonly dustMat: THREE.LineBasicMaterial;
-  private readonly dustBaseColor = new THREE.Color(0xa5f3fc);
-  private readonly dustCruiseColor = new THREE.Color(0x38bdf8);
+  private readonly dustMat: THREE.ShaderMaterial;
+  private readonly dustBaseColor = new THREE.Color(NEAR_DUST_TUNING.baseColorHex);
+  private readonly dustCruiseColor = new THREE.Color(NEAR_DUST_TUNING.cruiseColorHex);
+  private readonly dustParams: NearDustParams = { streakLength: 0.15, opacity: 0.012, colorBlend: 0 };
   private readonly moteNearTint = new THREE.Color(0xbae6fd);
   private readonly moteFarTint = new THREE.Color(0xc7d2fe);
   private currentStellarClass: 'standard' | 'black_hole' | 'pulsar' = 'standard';
@@ -478,6 +540,8 @@ export class ParticleField {
   private activeStarStreakLayers: 1 | 2 | 3 = 3;
   private shootingStarsEnabled = true;
   private timeAccum = 0;
+  private debrisTimeAccum = 0;
+  private midDebrisSteppedThisFrame = false;
 
   constructor(scene: THREE.Scene, isSoftwareGl: boolean) {
     // 0. Far Faint Per-System Galaxy Band & Nebula Backdrop
@@ -491,6 +555,7 @@ export class ParticleField {
     // 1. Space Dust Streaks wrapping around player ship (220m box)
     this.dustOrigins = new Float32Array(MAX_DUST_COUNT * 3);
     this.dustPositions = new Float32Array(MAX_DUST_COUNT * 6);
+    const dustTailFlags = new Float32Array(MAX_DUST_COUNT * 2);
 
     for (let i = 0; i < MAX_DUST_COUNT; i++) {
       const x = (Math.random() - 0.5) * DUST_BOX_SIZE;
@@ -505,17 +570,16 @@ export class ParticleField {
       this.dustPositions[i * 6 + 2] = z;
       this.dustPositions[i * 6 + 3] = x;
       this.dustPositions[i * 6 + 4] = y;
-      this.dustPositions[i * 6 + 5] = z + 0.5;
+      this.dustPositions[i * 6 + 5] = z + 0.15;
+
+      dustTailFlags[i * 2] = 0;
+      dustTailFlags[i * 2 + 1] = 1;
     }
 
     const dustGeo = new THREE.BufferGeometry();
     dustGeo.setAttribute('position', new THREE.BufferAttribute(this.dustPositions, 3));
-    this.dustMat = new THREE.LineBasicMaterial({
-      color: 0xa5f3fc,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-    });
+    dustGeo.setAttribute('aTailFlag', new THREE.BufferAttribute(dustTailFlags, 1));
+    this.dustMat = createNearDustMaterial();
     this.dustLines = new THREE.LineSegments(dustGeo, this.dustMat);
     this.dustLines.frustumCulled = false;
     scene.add(this.dustLines);
@@ -542,17 +606,20 @@ export class ParticleField {
     this.midDebrisMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.midDebrisMesh.frustumCulled = false;
 
-    const debrisPalette = [
-      new THREE.Color(0x64748b),
-      new THREE.Color(0x94a3b8),
-      new THREE.Color(0x78716c),
-      new THREE.Color(0x475569),
-    ];
+    const debrisPaletteHex = [0x64748b, 0x94a3b8, 0x78716c, 0x475569];
+    const debrisPalette = debrisPaletteHex.map((hex) => new THREE.Color(hex));
     for (let i = 0; i < MAX_MID_DEBRIS_COUNT; i++) {
+      let ox = (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE;
+      let oy = (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE;
+      let oz = (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE;
+      if (ox * ox + oy * oy + oz * oz < 40 * 40) {
+        ox += ox >= 0 ? 55 : -55;
+      }
+      const scale = 1.45 + Math.random() * 2.45;
       this.midDebrisSeeds.push({
-        ox: (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE,
-        oy: (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE,
-        oz: (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE,
+        ox,
+        oy,
+        oz,
         driftX: (Math.random() - 0.5) * 4.2,
         driftY: (Math.random() - 0.5) * 3.0,
         driftZ: (Math.random() - 0.5) * 4.2,
@@ -561,7 +628,16 @@ export class ParticleField {
         rotZ: Math.random() * Math.PI * 2,
         spinX: (Math.random() - 0.5) * 0.45,
         spinY: (Math.random() - 0.5) * 0.55,
-        scale: 1.45 + Math.random() * 2.45,
+        scale,
+        radius: scale * 0.95,
+        colorHex: debrisPaletteHex[i % debrisPaletteHex.length],
+        destroyed: false,
+        respawnTimer: 0,
+        hitCooldown: 0,
+        wx: ox,
+        wy: oy,
+        wz: oz,
+        visible: true,
       });
       _dummy.position.set(0, 0, 0);
       _dummy.scale.setScalar(0);
@@ -1063,6 +1139,262 @@ export class ParticleField {
     );
     (this.moteShells[0].mat.uniforms.uTint.value as THREE.Color).copy(this.moteNearTint);
     (this.moteShells[1].mat.uniforms.uTint.value as THREE.Color).copy(this.moteFarTint);
+
+    this.resetMidDebrisField();
+  }
+
+  public resetMidDebrisField(): void {
+    for (let i = 0; i < this.midDebrisSeeds.length; i++) {
+      const seed = this.midDebrisSeeds[i];
+      seed.destroyed = false;
+      seed.respawnTimer = 0;
+      seed.hitCooldown = 0;
+    }
+  }
+
+  private respawnMidDebrisSeed(
+    seed: MidDebrisSeed,
+    shipPos: THREE.Vector3,
+    shipForward: THREE.Vector3
+  ): void {
+    // Spawn on the outer boundary fade rim (maxAxis ~0.96..0.995) out of sight behind/beside the ship
+    const rim = (0.96 + Math.random() * 0.035) * MID_DEBRIS_HALF;
+    const axis = Math.floor(Math.random() * 3);
+    const sgn = Math.random() < 0.5 ? -1 : 1;
+    let rx = axis === 0 ? sgn * rim : (Math.random() * 2 - 1) * 0.92 * MID_DEBRIS_HALF;
+    let ry = axis === 1 ? sgn * rim : (Math.random() * 2 - 1) * 0.92 * MID_DEBRIS_HALF;
+    let rz = axis === 2 ? sgn * rim : (Math.random() * 2 - 1) * 0.92 * MID_DEBRIS_HALF;
+
+    if (rx * shipForward.x + ry * shipForward.y + rz * shipForward.z > 0.1 * MID_DEBRIS_HALF) {
+      rx = -rx;
+      ry = -ry;
+      rz = -rz;
+    }
+
+    seed.driftX = (Math.random() - 0.5) * 4.2;
+    seed.driftY = (Math.random() - 0.5) * 3.0;
+    seed.driftZ = (Math.random() - 0.5) * 4.2;
+    seed.rotX = Math.random() * Math.PI * 2;
+    seed.rotY = Math.random() * Math.PI * 2;
+    seed.rotZ = Math.random() * Math.PI * 2;
+    seed.spinX = (Math.random() - 0.5) * 0.45;
+    seed.spinY = (Math.random() - 0.5) * 0.55;
+    seed.scale = 1.45 + Math.random() * 2.45;
+    seed.radius = seed.scale * 0.95;
+
+    seed.ox = shipPos.x + rx - seed.driftX * this.debrisTimeAccum;
+    seed.oy = shipPos.y + ry - seed.driftY * this.debrisTimeAccum;
+    seed.oz = shipPos.z + rz - seed.driftZ * this.debrisTimeAccum;
+    seed.destroyed = false;
+    seed.respawnTimer = 0;
+    seed.wx = shipPos.x + rx;
+    seed.wy = shipPos.y + ry;
+    seed.wz = shipPos.z + rz;
+    seed.visible = true;
+  }
+
+  public updateMidDebris(
+    dt: number,
+    shipPos: THREE.Vector3,
+    shipForward: THREE.Vector3
+  ): void {
+    this.debrisTimeAccum += dt;
+    this.midDebrisSteppedThisFrame = true;
+
+    for (let i = 0; i < this.midDebrisSeeds.length; i++) {
+      const seed = this.midDebrisSeeds[i];
+      if (seed.hitCooldown > 0) {
+        seed.hitCooldown = Math.max(0, seed.hitCooldown - dt);
+      }
+      if (seed.destroyed) {
+        seed.respawnTimer -= dt;
+        if (seed.respawnTimer <= 0) {
+          this.respawnMidDebrisSeed(seed, shipPos, shipForward);
+        }
+      }
+    }
+
+    if (this.activeMidDebrisCount <= 0) return;
+
+    for (let i = 0; i < this.activeMidDebrisCount; i++) {
+      const seed = this.midDebrisSeeds[i];
+      if (seed.destroyed) {
+        seed.visible = false;
+        _dummy.position.set(shipPos.x, shipPos.y, shipPos.z);
+        _dummy.scale.setScalar(0);
+        _dummy.updateMatrix();
+        this.midDebrisMesh.setMatrixAt(i, _dummy.matrix);
+        continue;
+      }
+
+      const px = seed.ox + seed.driftX * this.debrisTimeAccum;
+      const py = seed.oy + seed.driftY * this.debrisTimeAccum;
+      const pz = seed.oz + seed.driftZ * this.debrisTimeAccum;
+
+      let rx = ((px - shipPos.x) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
+      if (rx > MID_DEBRIS_HALF) rx -= MID_DEBRIS_BOX_SIZE;
+      let ry = ((py - shipPos.y) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
+      if (ry > MID_DEBRIS_HALF) ry -= MID_DEBRIS_BOX_SIZE;
+      let rz = ((pz - shipPos.z) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
+      if (rz > MID_DEBRIS_HALF) rz -= MID_DEBRIS_BOX_SIZE;
+
+      const maxAxis = Math.max(Math.abs(rx), Math.abs(ry), Math.abs(rz)) / MID_DEBRIS_HALF;
+      const edgeFade = Math.max(0, Math.min(1, (1 - maxAxis) / 0.24));
+
+      seed.wx = shipPos.x + rx;
+      seed.wy = shipPos.y + ry;
+      seed.wz = shipPos.z + rz;
+      seed.visible = edgeFade > 0.04;
+
+      const finalScale = seed.scale * edgeFade;
+      _dummy.position.set(seed.wx, seed.wy, seed.wz);
+      _dummy.rotation.set(
+        seed.rotX + seed.spinX * this.debrisTimeAccum,
+        seed.rotY + seed.spinY * this.debrisTimeAccum,
+        seed.rotZ
+      );
+      _dummy.scale.setScalar(finalScale);
+      _dummy.updateMatrix();
+      this.midDebrisMesh.setMatrixAt(i, _dummy.matrix);
+    }
+    this.midDebrisMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  public shatterMidDebris(index: number, hitCooldownSec = DEBRIS_HIT_COOLDOWN_SEC): void {
+    if (index < 0 || index >= this.midDebrisSeeds.length) return;
+    const seed = this.midDebrisSeeds[index];
+    seed.destroyed = true;
+    seed.visible = false;
+    seed.respawnTimer = 1.6 + Math.random() * 1.4;
+    if (hitCooldownSec > seed.hitCooldown) {
+      seed.hitCooldown = hitCooldownSec;
+    }
+    if (index < this.activeMidDebrisCount) {
+      _dummy.scale.setScalar(0);
+      _dummy.updateMatrix();
+      this.midDebrisMesh.setMatrixAt(index, _dummy.matrix);
+      this.midDebrisMesh.instanceMatrix.needsUpdate = true;
+    }
+  }
+
+  public findMidDebrisContact(
+    prevShipPos: THREE.Vector3,
+    currShipPos: THREE.Vector3,
+    shipRadius: number,
+    startIndex: number,
+    outContact: MidDebrisContact
+  ): number {
+    if (this.activeMidDebrisCount <= 0 || startIndex >= this.activeMidDebrisCount) return -1;
+
+    const sx = currShipPos.x - prevShipPos.x;
+    const sy = currShipPos.y - prevShipPos.y;
+    const sz = currShipPos.z - prevShipPos.z;
+    const stepLenSq = sx * sx + sy * sy + sz * sz;
+    const halfStep = Math.sqrt(stepLenSq) * 0.5;
+    const midX = (prevShipPos.x + currShipPos.x) * 0.5;
+    const midY = (prevShipPos.y + currShipPos.y) * 0.5;
+    const midZ = (prevShipPos.z + currShipPos.z) * 0.5;
+    const broadphaseR = halfStep + shipRadius + 4.5;
+    const broadphaseSq = broadphaseR * broadphaseR;
+
+    for (let i = startIndex; i < this.activeMidDebrisCount; i++) {
+      const seed = this.midDebrisSeeds[i];
+      if (seed.destroyed || !seed.visible) continue;
+
+      const mdx = seed.wx - midX;
+      const mdy = seed.wy - midY;
+      const mdz = seed.wz - midZ;
+      if (mdx * mdx + mdy * mdy + mdz * mdz > broadphaseSq) continue;
+
+      let t = 0;
+      if (stepLenSq > 0.0001) {
+        t =
+          ((seed.wx - prevShipPos.x) * sx +
+            (seed.wy - prevShipPos.y) * sy +
+            (seed.wz - prevShipPos.z) * sz) /
+          stepLenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+      }
+
+      const cx = prevShipPos.x + sx * t;
+      const cy = prevShipPos.y + sy * t;
+      const cz = prevShipPos.z + sz * t;
+      const dx = seed.wx - cx;
+      const dy = seed.wy - cy;
+      const dz = seed.wz - cz;
+      const hitR = shipRadius + seed.radius;
+      if (dx * dx + dy * dy + dz * dz <= hitR * hitR) {
+        outContact.index = i;
+        outContact.wx = seed.wx;
+        outContact.wy = seed.wy;
+        outContact.wz = seed.wz;
+        outContact.radius = seed.radius;
+        outContact.colorHex = seed.colorHex;
+        outContact.cooldownRemainingSec = seed.hitCooldown;
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  public checkMidDebrisLaserHit(
+    prevBoltPos: THREE.Vector3,
+    currBoltPos: THREE.Vector3,
+    hitMargin: number,
+    outHit: MidDebrisLaserHit
+  ): boolean {
+    if (this.activeMidDebrisCount <= 0) return false;
+
+    const sx = currBoltPos.x - prevBoltPos.x;
+    const sy = currBoltPos.y - prevBoltPos.y;
+    const sz = currBoltPos.z - prevBoltPos.z;
+    const stepLenSq = sx * sx + sy * sy + sz * sz;
+    const halfStep = Math.sqrt(stepLenSq) * 0.5;
+    const midX = (prevBoltPos.x + currBoltPos.x) * 0.5;
+    const midY = (prevBoltPos.y + currBoltPos.y) * 0.5;
+    const midZ = (prevBoltPos.z + currBoltPos.z) * 0.5;
+    const broadphaseR = halfStep + hitMargin + 4.5;
+    const broadphaseSq = broadphaseR * broadphaseR;
+
+    for (let i = 0; i < this.activeMidDebrisCount; i++) {
+      const seed = this.midDebrisSeeds[i];
+      if (seed.destroyed || !seed.visible) continue;
+
+      const mdx = seed.wx - midX;
+      const mdy = seed.wy - midY;
+      const mdz = seed.wz - midZ;
+      if (mdx * mdx + mdy * mdy + mdz * mdz > broadphaseSq) continue;
+
+      let t = 0;
+      if (stepLenSq > 0.0001) {
+        t =
+          ((seed.wx - prevBoltPos.x) * sx +
+            (seed.wy - prevBoltPos.y) * sy +
+            (seed.wz - prevBoltPos.z) * sz) /
+          stepLenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+      }
+
+      const cx = prevBoltPos.x + sx * t;
+      const cy = prevBoltPos.y + sy * t;
+      const cz = prevBoltPos.z + sz * t;
+      const dx = seed.wx - cx;
+      const dy = seed.wy - cy;
+      const dz = seed.wz - cz;
+      const hitR = seed.radius + hitMargin;
+      if (dx * dx + dy * dy + dz * dz <= hitR * hitR) {
+        outHit.wx = seed.wx;
+        outHit.wy = seed.wy;
+        outHit.wz = seed.wz;
+        outHit.radius = seed.radius;
+        outHit.colorHex = seed.colorHex;
+        this.shatterMidDebris(i, 0);
+        return true;
+      }
+    }
+    return false;
   }
 
   public setSunAppearance(
@@ -1204,39 +1536,10 @@ export class ParticleField {
     }
 
     // 4. Middle Depth Layer: Sparse Flat-Shaded Tumbling Debris (780m box)
-    if (this.activeMidDebrisCount > 0) {
-      for (let i = 0; i < this.activeMidDebrisCount; i++) {
-        const seed = this.midDebrisSeeds[i];
-        const px = seed.ox + seed.driftX * this.timeAccum;
-        const py = seed.oy + seed.driftY * this.timeAccum;
-        const pz = seed.oz + seed.driftZ * this.timeAccum;
-
-        let rx = ((px - shipPos.x) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
-        if (rx > MID_DEBRIS_HALF) rx -= MID_DEBRIS_BOX_SIZE;
-        let ry = ((py - shipPos.y) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
-        if (ry > MID_DEBRIS_HALF) ry -= MID_DEBRIS_BOX_SIZE;
-        let rz = ((pz - shipPos.z) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
-        if (rz > MID_DEBRIS_HALF) rz -= MID_DEBRIS_BOX_SIZE;
-
-        const maxAxis = Math.max(Math.abs(rx), Math.abs(ry), Math.abs(rz)) / MID_DEBRIS_HALF;
-        const edgeFade = Math.max(0, Math.min(1, (1 - maxAxis) / 0.24));
-        const distSq = rx * rx + ry * ry + rz * rz;
-        const nearFade =
-          distSq < 18 * 18 ? 0 : distSq < 46 * 46 ? (Math.sqrt(distSq) - 18) / 28 : 1;
-
-        const finalScale = seed.scale * edgeFade * nearFade;
-        _dummy.position.set(shipPos.x + rx, shipPos.y + ry, shipPos.z + rz);
-        _dummy.rotation.set(
-          seed.rotX + seed.spinX * this.timeAccum,
-          seed.rotY + seed.spinY * this.timeAccum,
-          seed.rotZ
-        );
-        _dummy.scale.setScalar(finalScale);
-        _dummy.updateMatrix();
-        this.midDebrisMesh.setMatrixAt(i, _dummy.matrix);
-      }
-      this.midDebrisMesh.instanceMatrix.needsUpdate = true;
+    if (!this.midDebrisSteppedThisFrame) {
+      this.updateMidDebris(dt, shipPos, shipForward);
     }
+    this.midDebrisSteppedThisFrame = false;
 
     // 5. Ambient Shooting Stars (disabled on Low quality)
     if (this.shootingStarsEnabled) {
@@ -1307,17 +1610,19 @@ export class ParticleField {
     }
 
     // 6. Near Space Dust Streaks wrapping around player ship
-    const normalStreak = Math.max(0.55, Math.min(18, speed * 0.075));
-    const streakLen = normalStreak + cruiseBoost * 42 + warpBoost * 46;
-    this.dustMat.opacity = 0.42 + cruiseBoost * 0.4;
-    this.dustMat.color.copy(this.dustBaseColor).lerp(this.dustCruiseColor, cruiseBoost);
+    const dustParams = computeNearDustParams(speed, cruiseBoost, warpBoost, this.dustParams);
+    const streakLen = dustParams.streakLength;
+    this.dustMat.uniforms.uOpacity.value = dustParams.opacity;
+    (this.dustMat.uniforms.uColor.value as THREE.Color)
+      .copy(this.dustBaseColor)
+      .lerp(this.dustCruiseColor, dustParams.colorBlend);
 
     if (warpBoost > 0.05 || cruiseBoost > 0.15) {
       _relVel.copy(shipForward).multiplyScalar(-streakLen);
     } else if (speed > 1) {
       _relVel.normalize().multiplyScalar(-streakLen);
     } else {
-      _relVel.copy(shipForward).multiplyScalar(-0.6);
+      _relVel.copy(shipForward).multiplyScalar(-streakLen);
     }
 
     const posAttr = this.dustLines.geometry.attributes.position as THREE.BufferAttribute;

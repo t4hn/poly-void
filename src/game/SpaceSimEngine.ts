@@ -7,6 +7,7 @@ import {
   AUTO_DOCK_MAX_RANGE_M,
   computeCollisionDamage,
   computeMouseSteerAxes,
+  DOCKING_APPROACH_RANGE_M,
   evaluateDockingAlignment,
   evaluateMassLock,
   evaluateProximityWarning,
@@ -33,7 +34,11 @@ import {
 import { canJumpToSystem, MAX_JUMP_RANGE_LY } from './galaxy';
 import { getApproachCommsHail, getFactionSpec, getStationArchetypeLabel } from './factions';
 import { detectSoftwareGl } from './LowPolyHelpers';
-import { ParticleField } from './ParticleField';
+import {
+  type MidDebrisContact,
+  type MidDebrisLaserHit,
+  ParticleField,
+} from './ParticleField';
 import { PatrolManager } from './PatrolManager';
 import {
   PATROL_DESTRUCTION_REP_PENALTY,
@@ -59,7 +64,14 @@ import {
   type SystemLayoutPlan,
 } from './systemLayout';
 import { DEFAULT_SHIP_ID, getShipClassSpec } from './ships';
-import { getVisualQualityConfig } from './spaceDepth';
+import {
+  DEBRIS_CONTACT_SHIP_RADIUS_M,
+  DEBRIS_HIT_COOLDOWN_SEC,
+  evaluateDebrisContact,
+  getVisualQualityConfig,
+  type DebrisContactInputs,
+  type DebrisContactResult,
+} from './spaceDepth';
 import { createDefaultUpgrades } from './trading';
 import { getHudTheme } from './themes';
 import type { PilotSettings } from './saveState';
@@ -87,6 +99,44 @@ const _toTarget = new THREE.Vector3();
 const _proj = new THREE.Vector3();
 const _titleVel = new THREE.Vector3(0, 0, -18);
 const _titleFwd = new THREE.Vector3(0, 0, -1);
+const _prevShipPos = new THREE.Vector3();
+const _prevBoltPos = new THREE.Vector3();
+const _debrisPos = new THREE.Vector3();
+const _debrisContact: MidDebrisContact = {
+  index: 0,
+  wx: 0,
+  wy: 0,
+  wz: 0,
+  radius: 0,
+  colorHex: 0x94a3b8,
+  cooldownRemainingSec: 0,
+};
+const _debrisLaserHit: MidDebrisLaserHit = {
+  wx: 0,
+  wy: 0,
+  wz: 0,
+  radius: 0,
+  colorHex: 0x94a3b8,
+};
+const _debrisEvalInputs: DebrisContactInputs = {
+  speedMps: 0,
+  cruiseActive: false,
+  autoDockActive: false,
+  isDocked: false,
+  inDockingApproach: false,
+  stationDistanceM: 0,
+  rockCooldownRemainingSec: 0,
+  currentShield: 0,
+  currentHull: 0,
+  reducedMotion: false,
+};
+const _debrisEvalResult: DebrisContactResult = {
+  canTrigger: false,
+  shatterRock: false,
+  damage: 0,
+  vaporizeEffect: false,
+  cameraTrauma: 0,
+};
 
 export interface SpaceSimCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
@@ -1398,6 +1448,7 @@ export class SpaceSimEngine {
     if (this.hitstopTimer > 0) {
       this.hitstopTimer -= dt;
     } else if (this.autoDockActive) {
+      _prevShipPos.copy(this.ship.position);
       // Autopilot guidance: align to corridor staging point first if far/off-axis, then straight into bay
       const bay = this.station.getDockingBayWorldTransform();
       const corridorPoint = bay.position.clone().addScaledVector(bay.outwardNormal, 145);
@@ -1413,10 +1464,13 @@ export class SpaceSimEngine {
         distToBay > 450 ? 150 : distToBay > 160 ? 95 : 46;
 
       this.ship.updateAutoDock(dt, targetPos, desiredSpeed, this.camera, this.cameraMode);
+      this.ship.getForward(_fwd);
+      this.particles.updateMidDebris(dt, this.ship.position, _fwd);
       this.audio.updateThruster(this.ship.throttle, true, 0);
       this.asteroids.update(dt);
       this.checkCollisionsAndPickups();
     } else {
+      _prevShipPos.copy(this.ship.position);
       const input = this.readFlightInput();
       const gimbalTarget = this.getLockedPirateLeadTarget();
       this.ship.update(
@@ -1488,7 +1542,9 @@ export class SpaceSimEngine {
       ) {
         this.pirateCooldownTimer = computePostEncounterCooldownSec(Math.random());
       }
-      this.checkLaserHits();
+      this.ship.getForward(_fwd);
+      this.particles.updateMidDebris(dt, this.ship.position, _fwd);
+      this.checkLaserHits(dt);
       this.checkEnemyLaserHits();
       this.checkCollisionsAndPickups();
       this.checkProximityWarnings(dt);
@@ -1817,7 +1873,7 @@ export class SpaceSimEngine {
     );
   }
 
-  private checkLaserHits(): void {
+  private checkLaserHits(dt: number): void {
     for (const bolt of this.ship.laserPool) {
       if (!bolt.active) continue;
 
@@ -2009,12 +2065,14 @@ export class SpaceSimEngine {
         }
       }
 
+      let hitAsteroid = false;
       for (const ast of this.asteroids.asteroids) {
         if (ast.destroyed) continue;
         const dist = bolt.pos.distanceTo(ast.mesh.position);
         if (dist <= ast.radius + 4.5) {
           bolt.active = false;
           bolt.mesh.visible = false;
+          hitAsteroid = true;
           const destroyed = this.asteroids.damageAsteroid(ast, this.ship.getLaserDamage());
           if (destroyed) {
             this.asteroidsCleared++;
@@ -2030,6 +2088,16 @@ export class SpaceSimEngine {
           }
           break;
         }
+      }
+      if (hitAsteroid) continue;
+
+      _prevBoltPos.copy(bolt.pos).addScaledVector(bolt.vel, -Math.min(dt, 0.04));
+      if (this.particles.checkMidDebrisLaserHit(_prevBoltPos, bolt.pos, 3.8, _debrisLaserHit)) {
+        bolt.active = false;
+        bolt.mesh.visible = false;
+        _debrisPos.set(_debrisLaserHit.wx, _debrisLaserHit.wy, _debrisLaserHit.wz);
+        this.particles.spawnBurst(_debrisPos, 11, 46, _debrisLaserHit.colorHex, 0.85);
+        this.audio.playDebrisCrunch(0.5, false);
       }
     }
   }
@@ -2199,6 +2267,95 @@ export class SpaceSimEngine {
           }
         }
       }
+    }
+
+    // Mid-distance tumbling debris rock contacts (shatter on touch, minor speed-scaled hit)
+    const inDockingApproach =
+      docking.isInsideBay ||
+      docking.isReadyToDock ||
+      (docking.distanceMeters <= DOCKING_APPROACH_RANGE_M && docking.isCorridorAligned);
+    const shipSpeed = this.ship.velocity.length();
+    let debrisSearchIdx = 0;
+    while (debrisSearchIdx >= 0) {
+      debrisSearchIdx = this.particles.findMidDebrisContact(
+        _prevShipPos,
+        this.ship.position,
+        DEBRIS_CONTACT_SHIP_RADIUS_M,
+        debrisSearchIdx,
+        _debrisContact
+      );
+      if (debrisSearchIdx < 0) break;
+
+      _debrisEvalInputs.speedMps = shipSpeed;
+      _debrisEvalInputs.cruiseActive = this.ship.cruiseActive;
+      _debrisEvalInputs.autoDockActive = this.autoDockActive;
+      _debrisEvalInputs.isDocked = this.isDocked;
+      _debrisEvalInputs.inDockingApproach = inDockingApproach;
+      _debrisEvalInputs.stationDistanceM = distToStation;
+      _debrisEvalInputs.rockCooldownRemainingSec = _debrisContact.cooldownRemainingSec;
+      _debrisEvalInputs.currentShield = this.ship.shield;
+      _debrisEvalInputs.currentHull = this.ship.hull;
+      _debrisEvalInputs.reducedMotion = this.reducedMotion;
+
+      const contactRes = evaluateDebrisContact(_debrisEvalInputs, _debrisEvalResult);
+      if (contactRes.canTrigger) {
+        this.particles.shatterMidDebris(_debrisContact.index, DEBRIS_HIT_COOLDOWN_SEC);
+        _debrisPos.set(_debrisContact.wx, _debrisContact.wy, _debrisContact.wz);
+        this.handleDebrisImpact(contactRes, _debrisPos, _debrisContact.colorHex, shipSpeed);
+      }
+      debrisSearchIdx++;
+    }
+  }
+
+  private handleDebrisImpact(
+    contactRes: DebrisContactResult,
+    hitPos: THREE.Vector3,
+    rockColorHex: number,
+    speedMps: number
+  ): void {
+    if (contactRes.vaporizeEffect) {
+      this.particles.spawnBurst(hitPos, 10, 64, 0x7dd3fc, 0.72);
+      this.audio.playDebrisCrunch(0.35, true);
+      return;
+    }
+
+    const speedFactor = Math.min(1, Math.max(0, speedMps) / 240);
+    this.particles.spawnBurst(hitPos, 11, 40 + speedFactor * 16, rockColorHex, 0.85);
+    this.audio.playDebrisCrunch(0.25 + speedFactor * 0.65, false);
+
+    if (!this.reducedMotion && contactRes.cameraTrauma > 0) {
+      this.trauma = Math.min(1, this.trauma + contactRes.cameraTrauma);
+    }
+
+    if (contactRes.damage > 0) {
+      const prevHull = this.ship.hull;
+      const prevShield = this.ship.shield;
+      this.ship.applyDamage(contactRes.damage);
+      const shieldOnly = this.ship.hull === prevHull && this.ship.shield < prevShield;
+      this.particles.spawnBurst(
+        this.ship.position,
+        8,
+        34,
+        shieldOnly ? 0x38bdf8 : 0xf87171,
+        0.78
+      );
+      this.setAlert(
+        shieldOnly ? `SHIELD HIT -${contactRes.damage}` : `HULL IMPACT -${contactRes.damage}%`,
+        1.25
+      );
+
+      const damageAlert = evaluateShipDamageAlerts({
+        prevShield,
+        nextShield: this.ship.shield,
+        nextHull: this.ship.hull,
+        maxHull: this.ship.maxHull,
+        hullCriticalAlreadyAnnounced: this.hullCriticalAnnounced,
+      });
+      this.hullCriticalAnnounced = damageAlert.nextHullCriticalAnnounced;
+      if (damageAlert.spokenAlert) {
+        this.computer.speak(damageAlert.spokenAlert);
+      }
+      this.emitHudSnapshot();
     }
   }
 
