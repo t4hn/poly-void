@@ -35,12 +35,16 @@ import { PATROL_DESTRUCTION_REP_PENALTY } from './game/patrols';
 import { markSystemDiscovered } from './game/phenomena';
 import {
   clearSavedGame,
+  LEGACY_SETTINGS_STORAGE_KEY,
   loadGameFromStorage,
   loadSettingsFromStorage,
   saveGameToStorage,
   saveSettingsToStorage,
+  SETTINGS_STORAGE_KEY,
   type PilotSettings,
 } from './game/saveState';
+import { detectSoftwareGl } from './game/LowPolyHelpers';
+import { detectDefaultVisualQuality } from './game/spaceDepth';
 import { DEFAULT_SHIP_ID, getShipClassSpec } from './game/ships';
 import {
   applyEmergencyDistressJump,
@@ -72,6 +76,7 @@ import type {
   ShipClassId,
   StarSystem,
   TradingState,
+  VisualQuality,
 } from './game/types';
 
 function createInitialHud(
@@ -135,6 +140,7 @@ function createInitialHud(
     mouseSteerActive: false,
     gimbalLocked: false,
     cameraMode: initialSettings.cameraMode,
+    visualQuality: initialSettings.visualQuality,
     muted: initialSettings.muted,
     volume: initialSettings.volume,
     voiceEnabled: initialSettings.voiceEnabled,
@@ -203,7 +209,25 @@ export default function App() {
     };
   }, [galaxySector, defaultSystem]);
 
-  const initialSettings = useMemo(() => loadSettingsFromStorage(), []);
+  const initialSettings = useMemo(() => {
+    const loaded = loadSettingsFromStorage();
+    try {
+      const hasStored =
+        typeof window !== 'undefined' &&
+        window.localStorage &&
+        (window.localStorage.getItem(SETTINGS_STORAGE_KEY) ||
+          window.localStorage.getItem(LEGACY_SETTINGS_STORAGE_KEY));
+      if (!hasStored && typeof window !== 'undefined') {
+        loaded.visualQuality = detectDefaultVisualQuality(
+          detectSoftwareGl(),
+          typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : undefined
+        );
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return loaded;
+  }, []);
 
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const radarCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -592,6 +616,7 @@ export default function App() {
       invertPitch: hud.invertPitch,
       cameraMode: hud.cameraMode,
       hudTheme,
+      visualQuality: hud.visualQuality,
     });
   }, [
     hud.muted,
@@ -601,6 +626,7 @@ export default function App() {
     hud.invertPitch,
     hud.cameraMode,
     hudTheme,
+    hud.visualQuality,
   ]);
 
   // Sync Star Map & NEXUS open state and selected jump system into engine
@@ -1225,6 +1251,7 @@ export default function App() {
           onToggleMouseSteer={() => engineRef.current?.toggleMouseSteer()}
           onToggleInvertPitch={handleToggleInvertPitch}
           onToggleCamera={() => engineRef.current?.toggleCameraMode()}
+          onChangeVisualQuality={(q: VisualQuality) => engineRef.current?.setVisualQuality(q)}
           onResume={() => engineRef.current?.resume()}
           onSaveGame={handleManualSave}
           onRestart={() => handleRestartSector(true)}

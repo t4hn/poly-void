@@ -23,6 +23,16 @@ import {
 import { computeSystemAsteroidStyle } from './AsteroidField';
 import { AMBIENT_METEOR_POOL_SIZE } from './ParticleField';
 import {
+  BASE_CAMERA_FOV,
+  STAR_LAYER_PARALLAX,
+  VISUAL_QUALITY_CONFIGS,
+  computeHighSpeedCameraEffects,
+  computeLandmarkCueOpacityAndScale,
+  computeStarLayerOffset,
+  computeSystemBackdropPalette,
+  detectDefaultVisualQuality,
+} from './spaceDepth';
+import {
   SYSTEM_ARRIVAL_MAX_RADIUS_M,
   SYSTEM_ARRIVAL_MAX_VERTICAL_M,
   SYSTEM_ARRIVAL_MIN_RADIUS_M,
@@ -861,6 +871,7 @@ test('pilot settings save, load, and sanitize defaults across localStorage resta
     invertPitch: true,
     cameraMode: 'chase' as const,
     hudTheme: 'amber' as const,
+    visualQuality: 'medium' as const,
   };
   saveSettingsToStorage(custom, mockStorage);
   assert.deepEqual(loadSettingsFromStorage(mockStorage), custom);
@@ -873,6 +884,7 @@ test('pilot settings save, load, and sanitize defaults across localStorage resta
     invertPitch: true,
     cameraMode: 'invalid',
     hudTheme: 'unknown_theme',
+    visualQuality: 'ultra_invalid',
   });
   assert.deepEqual(sanitized, {
     muted: DEFAULT_PILOT_SETTINGS.muted,
@@ -882,6 +894,7 @@ test('pilot settings save, load, and sanitize defaults across localStorage resta
     invertPitch: true,
     cameraMode: 'cockpit',
     hudTheme: 'cobalt',
+    visualQuality: 'high',
   });
 });
 
@@ -2276,6 +2289,7 @@ test('NEXUS 1.0 selectors expose live ship, cargo, navigation, and masked 64-sys
     mouseSteerActive: false,
     gimbalLocked: false,
     cameraMode: 'cockpit',
+    visualQuality: 'high',
     muted: false,
     volume: 0.7,
     voiceEnabled: true,
@@ -2807,6 +2821,7 @@ test('NEXUS overview reports live flight/autopilot statuses and selectNexusLiveA
     mouseSteerActive: false,
     gimbalLocked: false,
     cameraMode: 'cockpit',
+    visualQuality: 'high',
     muted: false,
     volume: 0.7,
     voiceEnabled: true,
@@ -2926,6 +2941,138 @@ test('NEXUS overview reports live flight/autopilot statuses and selectNexusLiveA
   assert.ok(infoAlert);
   assert.equal(infoAlert.severity, 'info');
 });
+
+test('visual quality presets scale depth layers monotonically and detect hardware defaults', () => {
+  const low = VISUAL_QUALITY_CONFIGS.low;
+  const med = VISUAL_QUALITY_CONFIGS.medium;
+  const high = VISUAL_QUALITY_CONFIGS.high;
+
+  assert.ok(low.nearDustCount < med.nearDustCount && med.nearDustCount < high.nearDustCount);
+  assert.ok(low.midDebrisCount < med.midDebrisCount && med.midDebrisCount < high.midDebrisCount);
+  assert.ok(low.midMoteNearCount < med.midMoteNearCount && med.midMoteNearCount < high.midMoteNearCount);
+  assert.ok(low.midMoteFarCount < med.midMoteFarCount && med.midMoteFarCount < high.midMoteFarCount);
+  assert.ok(low.starLayerCounts[0] < med.starLayerCounts[0] && med.starLayerCounts[0] < high.starLayerCounts[0]);
+  assert.ok(low.starStreakLayers < med.starStreakLayers && med.starStreakLayers < high.starStreakLayers);
+  assert.ok(low.backdropOctaves < med.backdropOctaves && med.backdropOctaves < high.backdropOctaves);
+
+  assert.equal(detectDefaultVisualQuality(true, 16), 'low');
+  assert.equal(detectDefaultVisualQuality(false, 4), 'medium');
+  assert.equal(detectDefaultVisualQuality(false, 8), 'high');
+});
+
+test('layered star parallax offsets depend only on translation and preserve depth ordering', () => {
+  const shipPos = { x: 24000, y: -1200, z: 36000 };
+  const inner = computeStarLayerOffset(shipPos, STAR_LAYER_PARALLAX[0]);
+  const mid = computeStarLayerOffset(shipPos, STAR_LAYER_PARALLAX[1]);
+  const outer = computeStarLayerOffset(shipPos, STAR_LAYER_PARALLAX[2]);
+
+  // Closer layer shifts slightly more relative to ship translation than outer layer
+  const innerShift = Math.hypot(shipPos.x - inner.x, shipPos.y - inner.y, shipPos.z - inner.z);
+  const midShift = Math.hypot(shipPos.x - mid.x, shipPos.y - mid.y, shipPos.z - mid.z);
+  const outerShift = Math.hypot(shipPos.x - outer.x, shipPos.y - outer.y, shipPos.z - outer.z);
+
+  assert.ok(innerShift > midShift && midShift > outerShift && outerShift > 0);
+  assert.ok(innerShift < 2000, 'Parallax shift remains subtle relative to 76km+ star sphere');
+
+  // Extreme deep-space travel clamps shift safely so stars never get left behind
+  const extreme = computeStarLayerOffset({ x: 5_000_000, y: 0, z: 0 }, STAR_LAYER_PARALLAX[0], 16000);
+  assert.equal(Math.round(5_000_000 - extreme.x), 16000);
+});
+
+test('per-system far backdrop palettes vary deterministically by economy, faction, and stellar class', () => {
+  const sector = generateGalaxySector(1984);
+  const lave = sector[0];
+  const blackHole = sector.find((s) => s.stellarClass === 'black_hole') ?? sector[1];
+  const pulsar = sector.find((s) => s.stellarClass === 'pulsar') ?? sector[2];
+
+  const palA = computeSystemBackdropPalette(lave);
+  const palA2 = computeSystemBackdropPalette(lave);
+  assert.deepEqual(palA, palA2, 'Backdrop palette must be deterministic for the same system');
+
+  const palBH = computeSystemBackdropPalette(blackHole);
+  const palPul = computeSystemBackdropPalette(pulsar);
+
+  assert.notEqual(palA.bandPrimaryHex, palBH.bandPrimaryHex);
+  assert.notEqual(palA.bandSecondaryHex, palPul.bandSecondaryHex);
+  assert.notEqual(palA.bandTiltX, palBH.bandTiltX);
+  assert.ok(palA.bandIntensity > 0.2 && palA.bandIntensity < 0.6);
+});
+
+test('distant landmark cues stay invisible up close and maintain a dim readable glow from afar', () => {
+  const closePlanet = computeLandmarkCueOpacityAndScale({
+    distanceMeters: 3000,
+    bodyRadiusMeters: 2200,
+    baseScaleMeters: 6160,
+    nearFadeStart: 5280,
+    nearFadeEnd: 15840,
+    maxOpacity: 0.34,
+    minAngularFactor: 0.036,
+  });
+  assert.equal(closePlanet.opacity, 0);
+
+  const farPlanet = computeLandmarkCueOpacityAndScale({
+    distanceMeters: 65000,
+    bodyRadiusMeters: 2200,
+    baseScaleMeters: 6160,
+    nearFadeStart: 5280,
+    nearFadeEnd: 15840,
+    maxOpacity: 0.34,
+    minAngularFactor: 0.036,
+  });
+  assert.equal(farPlanet.opacity, 0.34);
+  assert.ok(farPlanet.scale >= 6160);
+});
+
+test('high-speed FOV widening and sway respond to speed/cruise/jump and respect reduced motion', () => {
+  const idle = computeHighSpeedCameraEffects({
+    speedMps: 0,
+    maxSpeedMps: 220,
+    cruiseBlend: 0,
+    warpBoost: 0,
+    timeAccum: 4.2,
+    reducedMotion: false,
+  });
+  assert.equal(idle.targetFov, BASE_CAMERA_FOV);
+  assert.equal(idle.swayRoll, 0);
+  assert.equal(idle.swayPitch, 0);
+
+  const cruise = computeHighSpeedCameraEffects({
+    speedMps: 3500,
+    maxSpeedMps: 220,
+    cruiseBlend: 1,
+    warpBoost: 0,
+    timeAccum: 1.7,
+    reducedMotion: false,
+  });
+  assert.ok(cruise.targetFov > BASE_CAMERA_FOV + 15);
+  assert.ok(Math.abs(cruise.swayRoll) > 0 || Math.abs(cruise.swayPitch) > 0);
+
+  const jump = computeHighSpeedCameraEffects({
+    speedMps: 3500,
+    maxSpeedMps: 220,
+    cruiseBlend: 1,
+    warpBoost: 1,
+    timeAccum: 1.7,
+    reducedMotion: false,
+  });
+  assert.ok(jump.targetFov > cruise.targetFov);
+
+  const reduced = computeHighSpeedCameraEffects({
+    speedMps: 3500,
+    maxSpeedMps: 220,
+    cruiseBlend: 1,
+    warpBoost: 1,
+    timeAccum: 1.7,
+    reducedMotion: true,
+  });
+  assert.equal(reduced.targetFov, BASE_CAMERA_FOV);
+  assert.equal(reduced.swayPitch, 0);
+  assert.equal(reduced.swayYaw, 0);
+  assert.equal(reduced.swayRoll, 0);
+  assert.equal(reduced.chaseLateral, 0);
+  assert.equal(reduced.chaseVertical, 0);
+});
+
 
 
 

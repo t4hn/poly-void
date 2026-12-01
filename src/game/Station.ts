@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { getFactionSpec } from './factions';
-import { attachFacetOutlines, createFlatMaterial } from './LowPolyHelpers';
+import {
+  attachFacetOutlines,
+  createDistantCueTexture,
+  createFlatMaterial,
+} from './LowPolyHelpers';
+import { computeLandmarkCueOpacityAndScale } from './spaceDepth';
 import type { FactionName, StationArchetype } from './types';
 
 const _bayWorldPos = new THREE.Vector3();
@@ -28,6 +33,8 @@ export class Station {
   private readonly spinGroup: THREE.Group;
   private counterSpinGroup: THREE.Group | null = null;
   private bayAnchor: THREE.Object3D;
+  private readonly distantCueMat: THREE.SpriteMaterial;
+  private readonly distantCueSprite: THREE.Sprite;
   private beaconStrips: THREE.MeshStandardMaterial[] = [];
   private strobeMeshes: THREE.MeshStandardMaterial[] = [];
   private ownedMaterials: THREE.Material[] = [];
@@ -50,6 +57,20 @@ export class Station {
 
     this.bayAnchor = new THREE.Object3D();
     this.spinGroup.add(this.bayAnchor);
+
+    this.distantCueMat = new THREE.SpriteMaterial({
+      map: createDistantCueTexture(),
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    this.distantCueSprite = new THREE.Sprite(this.distantCueMat);
+    this.distantCueSprite.visible = false;
+    this.distantCueSprite.scale.set(280, 280, 1);
+    this.group.add(this.distantCueSprite);
 
     this.configure(faction, archetype, this.name);
   }
@@ -182,6 +203,7 @@ export class Station {
 
     const spec = getFactionSpec(faction);
     this.beaconCadence = spec.palette.beaconCadence;
+    this.distantCueMat.color.setHex(spec.palette.primaryGlowHex);
     const mats = this.createMaterials(faction);
 
     const archetypeSpinBase =
@@ -858,7 +880,7 @@ export class Station {
     });
   }
 
-  public update(dt: number): void {
+  public update(dt: number, cameraPos?: THREE.Vector3): void {
     this.elapsed += dt;
     this.spinGroup.rotation.z += this.baseRotationSpeed * dt;
     if (this.counterSpinGroup) {
@@ -874,6 +896,25 @@ export class Station {
     for (let i = 0; i < this.strobeMeshes.length; i++) {
       const pulse = Math.sin(this.elapsed * 3.2 + i * Math.PI) > 0.35 ? 2.8 : 0.4;
       this.strobeMeshes[i].emissiveIntensity = pulse;
+    }
+
+    if (cameraPos) {
+      const dist = cameraPos.distanceTo(this.group.position);
+      const cue = computeLandmarkCueOpacityAndScale({
+        distanceMeters: dist,
+        bodyRadiusMeters: this.collisionRadius,
+        baseScaleMeters: 280,
+        nearFadeStart: 1400,
+        nearFadeEnd: 4800,
+        maxOpacity: 0.46,
+        minAngularFactor: 0.018,
+      });
+      this.distantCueSprite.visible = cue.opacity > 0.004;
+      if (this.distantCueSprite.visible) {
+        const pulse = 0.84 + 0.16 * Math.sin(this.elapsed * this.beaconCadence);
+        this.distantCueMat.opacity = cue.opacity * pulse;
+        this.distantCueSprite.scale.set(cue.scale, cue.scale, 1);
+      }
     }
   }
 

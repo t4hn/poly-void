@@ -1,9 +1,33 @@
 import * as THREE from 'three';
 import { createSunCoronaTexture } from './LowPolyHelpers';
+import {
+  computeStarLayerOffset,
+  computeSystemBackdropPalette,
+  getVisualQualityConfig,
+  STAR_LAYER_PARALLAX,
+  STAR_LAYER_RADII,
+} from './spaceDepth';
+import type { StarSystem, VisualQuality } from './types';
 
-const DUST_COUNT = 260;
+const MAX_DUST_COUNT = 260;
 const DUST_BOX_SIZE = 220;
 const DUST_HALF = DUST_BOX_SIZE / 2;
+
+const MAX_MID_DEBRIS_COUNT = 64;
+const MID_DEBRIS_BOX_SIZE = 780;
+const MID_DEBRIS_HALF = MID_DEBRIS_BOX_SIZE / 2;
+
+const MAX_MOTE_NEAR_COUNT = 220;
+const MOTE_NEAR_BOX_SIZE = 1500;
+const MOTE_NEAR_HALF = MOTE_NEAR_BOX_SIZE / 2;
+
+const MAX_MOTE_FAR_COUNT = 160;
+const MOTE_FAR_BOX_SIZE = 3200;
+const MOTE_FAR_HALF = MOTE_FAR_BOX_SIZE / 2;
+
+const MAX_STAR_LAYER_COUNTS: readonly [number, number, number] = [440, 660, 880];
+const STAR_LAYER_POINT_SIZES: readonly [number, number, number] = [3.7, 3.0, 2.3];
+const STAR_LAYER_STREAK_LENGTHS: readonly [number, number, number] = [7800, 5600, 3800];
 
 const HYPERSPACE_LINE_COUNT = 180;
 const HYPERSPACE_DEPTH = 260;
@@ -32,8 +56,44 @@ interface BurstParticle {
   color: THREE.Color;
 }
 
+interface MidDebrisSeed {
+  ox: number;
+  oy: number;
+  oz: number;
+  driftX: number;
+  driftY: number;
+  driftZ: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  spinX: number;
+  spinY: number;
+  scale: number;
+}
+
+interface StarLayerRuntime {
+  points: THREE.Points;
+  pointsGeo: THREE.BufferGeometry;
+  pointsMat: THREE.ShaderMaterial;
+  streaks: THREE.LineSegments;
+  streaksGeo: THREE.BufferGeometry;
+  streaksMat: THREE.ShaderMaterial;
+  radius: number;
+  parallax: number;
+  maxCount: number;
+  baseStreakLen: number;
+}
+
+interface MoteShellRuntime {
+  points: THREE.Points;
+  geo: THREE.BufferGeometry;
+  mat: THREE.ShaderMaterial;
+  maxCount: number;
+}
+
 const _dummy = new THREE.Object3D();
 const _relVel = new THREE.Vector3();
+const _travelDir = new THREE.Vector3();
 const _negZ = new THREE.Vector3(0, 0, -1);
 const _upVec = new THREE.Vector3(0, 1, 0);
 const _randDir = new THREE.Vector3();
@@ -59,7 +119,6 @@ function createAccretionDiskTexture(): THREE.CanvasTexture {
     ctx.fillStyle = ringGrad;
     ctx.fillRect(0, 0, size, size);
 
-    // Spiral filaments for visual rotation read
     ctx.strokeStyle = 'rgba(255, 237, 213, 0.28)';
     ctx.lineWidth = 3;
     for (let s = 0; s < 14; s++) {
@@ -103,10 +162,281 @@ function createPulsarJetTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+function createBackdropMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uBandPrimary: { value: new THREE.Color(0x1e3a5f) },
+      uBandSecondary: { value: new THREE.Color(0x475569) },
+      uCoreGlow: { value: new THREE.Color(0x94a3b8) },
+      uBandIntensity: { value: 0.32 },
+      uNebulaIntensity: { value: 0.18 },
+      uDustContrast: { value: 0.44 },
+      uTime: { value: 0 },
+      uOctaves: { value: 3 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uBandPrimary;
+      uniform vec3 uBandSecondary;
+      uniform vec3 uCoreGlow;
+      uniform float uBandIntensity;
+      uniform float uNebulaIntensity;
+      uniform float uDustContrast;
+      uniform float uTime;
+      uniform float uOctaves;
+
+      varying vec3 vDir;
+
+      float trigNoise(vec3 p) {
+        float n = sin(p.x * 2.3 + p.y * 1.7) * cos(p.z * 2.1 - p.x * 1.3);
+        if (uOctaves > 1.5) {
+          n += 0.52 * sin(p.y * 4.9 - p.z * 3.7 + uTime * 0.015) * cos(p.x * 4.3 + p.z * 2.9);
+        }
+        if (uOctaves > 2.5) {
+          n += 0.28 * cos(p.z * 8.1 + p.x * 6.7 - uTime * 0.022) * sin(p.y * 7.4 - p.x * 5.2);
+        }
+        return n * 0.5 + 0.5;
+      }
+
+      void main() {
+        vec3 d = normalize(vDir);
+        float drift = uTime * 0.004;
+        vec3 p = vec3(
+          d.x * cos(drift) - d.z * sin(drift),
+          d.y,
+          d.x * sin(drift) + d.z * cos(drift)
+        );
+
+        float warp = trigNoise(p * 1.45) - 0.5;
+        float bandCoord = d.y + warp * 0.18;
+        float mainBand = exp(-pow(abs(bandCoord) * 3.8, 1.7));
+        float wideWash = exp(-pow(abs(bandCoord) * 1.9, 1.5)) * 0.42;
+
+        float riftCoord = abs(d.y + warp * 0.11);
+        float dustLane = mix(1.0 - uDustContrast, 1.0, smoothstep(0.02, 0.2, riftCoord));
+
+        float coreBias = pow(max(0.0, dot(p, normalize(vec3(0.82, 0.08, 0.56)))), 3.0);
+        float cloudDetail = trigNoise(p * 2.4 + vec3(1.7, -0.8, 2.3));
+        float offBandLobe = smoothstep(0.54, 0.92, trigNoise(p * 1.85 + vec3(-2.1, 1.4, 0.9)));
+
+        float bandAlpha = (mainBand * (0.62 + 0.38 * cloudDetail) + wideWash) * dustLane;
+        vec3 col = uBandPrimary * bandAlpha * uBandIntensity;
+        col += uBandSecondary * (offBandLobe * (0.28 + 0.72 * mainBand) + wideWash * 0.35) * uNebulaIntensity;
+        col += uCoreGlow * coreBias * mainBand * (uBandIntensity * 0.65);
+
+        float alpha = clamp(bandAlpha * uBandIntensity * 1.25 + offBandLobe * uNebulaIntensity * 0.9, 0.0, 0.72);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    side: THREE.BackSide,
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+  });
+}
+
+function createStarPointsMaterial(pointSize: number): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uPointSize: { value: pointSize },
+      uPixelRatio: { value: 1 },
+      uTime: { value: 0 },
+      uStreakFade: { value: 1 },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 color;
+      attribute float aPhase;
+      attribute float aMag;
+
+      uniform float uPointSize;
+      uniform float uPixelRatio;
+      uniform float uTime;
+
+      varying vec3 vColor;
+      varying float vTwinkle;
+
+      void main() {
+        vColor = color;
+        float tw = 0.84 + 0.16 * sin(uTime * 1.8 + aPhase);
+        vTwinkle = tw;
+        gl_PointSize = uPointSize * aMag * uPixelRatio;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uStreakFade;
+      varying vec3 vColor;
+      varying float vTwinkle;
+
+      void main() {
+        vec2 c = gl_PointCoord - vec2(0.5);
+        float d = length(c) * 2.0;
+        if (d > 1.0) discard;
+        float core = smoothstep(1.0, 0.12, d);
+        float alpha = core * vTwinkle * uStreakFade;
+        gl_FragColor = vec4(vColor, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+  });
+}
+
+function createStarStreaksMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uStreakVec: { value: new THREE.Vector3() },
+      uOpacity: { value: 0 },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 color;
+      attribute float aTailFlag;
+
+      uniform vec3 uStreakVec;
+
+      varying vec3 vColor;
+      varying float vTailAlpha;
+
+      void main() {
+        vColor = color;
+        vTailAlpha = 1.0 - aTailFlag * 0.9;
+        vec3 extruded = position + uStreakVec * aTailFlag;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(extruded, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uOpacity;
+      varying vec3 vColor;
+      varying float vTailAlpha;
+
+      void main() {
+        gl_FragColor = vec4(vColor, uOpacity * vTailAlpha);
+      }
+    `,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
+  });
+}
+
+function createWrappingMoteMaterial(
+  boxSize: number,
+  pointSize: number,
+  opacity: number
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uShipPos: { value: new THREE.Vector3() },
+      uBoxSize: { value: boxSize },
+      uHalfBox: { value: boxSize * 0.5 },
+      uPointSize: { value: pointSize },
+      uPixelRatio: { value: 1 },
+      uOpacity: { value: opacity },
+      uTime: { value: 0 },
+      uTint: { value: new THREE.Color(0xbae6fd) },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 aDrift;
+      attribute float aScale;
+
+      uniform vec3 uShipPos;
+      uniform float uBoxSize;
+      uniform float uHalfBox;
+      uniform float uPointSize;
+      uniform float uPixelRatio;
+      uniform float uTime;
+
+      varying float vFade;
+
+      void main() {
+        vec3 base = position + aDrift * uTime;
+        vec3 rel = mod(mod(base - uShipPos, uBoxSize) + uBoxSize, uBoxSize) - uHalfBox;
+        float maxAxis = max(abs(rel.x), max(abs(rel.y), abs(rel.z))) / uHalfBox;
+        float edgeFade = smoothstep(1.0, 0.72, maxAxis);
+        float dist = length(rel);
+        float nearFade = smoothstep(42.0, 145.0, dist);
+        vFade = edgeFade * nearFade;
+
+        vec3 worldPos = uShipPos + rel;
+        vec4 mvPos = modelViewMatrix * vec4(worldPos, 1.0);
+        gl_PointSize = clamp(uPointSize * aScale * uPixelRatio * (460.0 / max(80.0, -mvPos.z)), 1.3, 6.5);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uOpacity;
+      uniform vec3 uTint;
+
+      varying float vFade;
+
+      void main() {
+        if (vFade <= 0.005) discard;
+        vec2 c = gl_PointCoord - vec2(0.5);
+        float d = length(c) * 2.0;
+        if (d > 1.0) discard;
+        float soft = smoothstep(1.0, 0.15, d);
+        gl_FragColor = vec4(uTint, soft * vFade * uOpacity);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+  });
+}
+
+function buildMoteShell(
+  scene: THREE.Scene,
+  maxCount: number,
+  boxSize: number,
+  pointSize: number,
+  opacity: number
+): MoteShellRuntime {
+  const positions = new Float32Array(maxCount * 3);
+  const drifts = new Float32Array(maxCount * 3);
+  const scales = new Float32Array(maxCount);
+
+  for (let i = 0; i < maxCount; i++) {
+    positions[i * 3] = (Math.random() - 0.5) * boxSize;
+    positions[i * 3 + 1] = (Math.random() - 0.5) * boxSize;
+    positions[i * 3 + 2] = (Math.random() - 0.5) * boxSize;
+
+    drifts[i * 3] = (Math.random() - 0.5) * 6.5;
+    drifts[i * 3 + 1] = (Math.random() - 0.5) * 4.5;
+    drifts[i * 3 + 2] = (Math.random() - 0.5) * 6.5;
+
+    scales[i] = 0.65 + Math.random() * 0.75;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('aDrift', new THREE.BufferAttribute(drifts, 3));
+  geo.setAttribute('aScale', new THREE.BufferAttribute(scales, 1));
+
+  const mat = createWrappingMoteMaterial(boxSize, pointSize, opacity);
+  const points = new THREE.Points(geo, mat);
+  points.frustumCulled = false;
+  points.renderOrder = -4;
+  scene.add(points);
+
+  return { points, geo, mat, maxCount };
+}
+
 export class ParticleField {
+  public readonly backdropMesh: THREE.Mesh;
   public readonly dustLines: THREE.LineSegments;
   public readonly hyperspaceLines: THREE.LineSegments;
-  public readonly starPoints: THREE.Points;
+  public readonly starPoints: THREE.Points; // primary star layer alias for compatibility
+  public readonly starLayers: StarLayerRuntime[] = [];
+  public readonly midDebrisMesh: THREE.InstancedMesh;
+  public readonly moteShells: MoteShellRuntime[] = [];
   public readonly sunGroup: THREE.Group;
   public readonly standardSunGroup: THREE.Group;
   public readonly blackHoleGroup: THREE.Group;
@@ -114,8 +444,10 @@ export class ParticleField {
   public readonly burstMesh: THREE.InstancedMesh;
   public readonly shootingStarLines: THREE.LineSegments;
 
+  private readonly backdropMat: THREE.ShaderMaterial;
   private readonly dustOrigins: Float32Array;
   private readonly dustPositions: Float32Array;
+  private readonly midDebrisSeeds: MidDebrisSeed[] = [];
   private readonly tunnelSeeds: Float32Array; // [radius, angle, zOffset, speedMult]
   private readonly tunnelPositions: Float32Array;
   private readonly tunnelMat: THREE.LineBasicMaterial;
@@ -129,21 +461,38 @@ export class ParticleField {
   private readonly sunSpriteMat: THREE.SpriteMaterial;
   private readonly sunOuterSprite: THREE.Sprite;
   private readonly sunOuterSpriteMat: THREE.SpriteMaterial;
+  private readonly bhHaloSprite: THREE.Sprite;
+  private readonly pulsarGlowSprite: THREE.Sprite;
   private readonly blackHoleDiskMesh: THREE.Mesh;
   private readonly blackHoleOuterDiskMesh: THREE.Mesh;
   private readonly pulsarBeamAxis: THREE.Group;
   private readonly dustMat: THREE.LineBasicMaterial;
   private readonly dustBaseColor = new THREE.Color(0xa5f3fc);
   private readonly dustCruiseColor = new THREE.Color(0x38bdf8);
+  private readonly moteNearTint = new THREE.Color(0xbae6fd);
+  private readonly moteFarTint = new THREE.Color(0xc7d2fe);
   private currentStellarClass: 'standard' | 'black_hole' | 'pulsar' = 'standard';
+  private visualQuality: VisualQuality = 'high';
+  private activeDustCount = MAX_DUST_COUNT;
+  private activeMidDebrisCount = MAX_MID_DEBRIS_COUNT;
+  private activeStarStreakLayers: 1 | 2 | 3 = 3;
+  private shootingStarsEnabled = true;
   private timeAccum = 0;
 
   constructor(scene: THREE.Scene, isSoftwareGl: boolean) {
-    // 1. Space Dust Streaks wrapping around player ship
-    this.dustOrigins = new Float32Array(DUST_COUNT * 3);
-    this.dustPositions = new Float32Array(DUST_COUNT * 6);
+    // 0. Far Faint Per-System Galaxy Band & Nebula Backdrop
+    const backdropGeo = new THREE.SphereGeometry(136000, 32, 22);
+    this.backdropMat = createBackdropMaterial();
+    this.backdropMesh = new THREE.Mesh(backdropGeo, this.backdropMat);
+    this.backdropMesh.frustumCulled = false;
+    this.backdropMesh.renderOrder = -20;
+    scene.add(this.backdropMesh);
 
-    for (let i = 0; i < DUST_COUNT; i++) {
+    // 1. Space Dust Streaks wrapping around player ship (220m box)
+    this.dustOrigins = new Float32Array(MAX_DUST_COUNT * 3);
+    this.dustPositions = new Float32Array(MAX_DUST_COUNT * 6);
+
+    for (let i = 0; i < MAX_DUST_COUNT; i++) {
       const x = (Math.random() - 0.5) * DUST_BOX_SIZE;
       const y = (Math.random() - 0.5) * DUST_BOX_SIZE;
       const z = (Math.random() - 0.5) * DUST_BOX_SIZE;
@@ -171,7 +520,66 @@ export class ParticleField {
     this.dustLines.frustumCulled = false;
     scene.add(this.dustLines);
 
-    // 1b. Hyperspace Tunnel Star-Lines (activated during 3s jump countdown)
+    // 1a. Middle Depth Layer: Sparse Low-Poly Tumbling Debris (780m wrapping box)
+    const debrisGeo = new THREE.IcosahedronGeometry(1.0, 0);
+    const debrisPos = debrisGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < debrisPos.count; i++) {
+      const vx = debrisPos.getX(i);
+      const vy = debrisPos.getY(i);
+      const vz = debrisPos.getZ(i);
+      const warp = 0.78 + 0.34 * Math.abs(Math.sin(vx * 3.1 + vy * 2.7 + vz * 1.9));
+      debrisPos.setXYZ(i, vx * warp, vy * (0.72 + 0.25 * Math.cos(vz * 2.5)), vz * warp);
+    }
+    debrisGeo.computeVertexNormals();
+
+    const debrisMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.88,
+      metalness: 0.14,
+      flatShading: true,
+    });
+    this.midDebrisMesh = new THREE.InstancedMesh(debrisGeo, debrisMat, MAX_MID_DEBRIS_COUNT);
+    this.midDebrisMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.midDebrisMesh.frustumCulled = false;
+
+    const debrisPalette = [
+      new THREE.Color(0x64748b),
+      new THREE.Color(0x94a3b8),
+      new THREE.Color(0x78716c),
+      new THREE.Color(0x475569),
+    ];
+    for (let i = 0; i < MAX_MID_DEBRIS_COUNT; i++) {
+      this.midDebrisSeeds.push({
+        ox: (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE,
+        oy: (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE,
+        oz: (Math.random() - 0.5) * MID_DEBRIS_BOX_SIZE,
+        driftX: (Math.random() - 0.5) * 4.2,
+        driftY: (Math.random() - 0.5) * 3.0,
+        driftZ: (Math.random() - 0.5) * 4.2,
+        rotX: Math.random() * Math.PI * 2,
+        rotY: Math.random() * Math.PI * 2,
+        rotZ: Math.random() * Math.PI * 2,
+        spinX: (Math.random() - 0.5) * 0.45,
+        spinY: (Math.random() - 0.5) * 0.55,
+        scale: 1.45 + Math.random() * 2.45,
+      });
+      _dummy.position.set(0, 0, 0);
+      _dummy.scale.setScalar(0);
+      _dummy.updateMatrix();
+      this.midDebrisMesh.setMatrixAt(i, _dummy.matrix);
+      this.midDebrisMesh.setColorAt(i, debrisPalette[i % debrisPalette.length]);
+    }
+    this.midDebrisMesh.instanceMatrix.needsUpdate = true;
+    if (this.midDebrisMesh.instanceColor) this.midDebrisMesh.instanceColor.needsUpdate = true;
+    scene.add(this.midDebrisMesh);
+
+    // 1b. Middle Depth Layer: Two Faint GPU-Wrapped Mote Shells (1500m & 3200m boxes)
+    this.moteShells.push(
+      buildMoteShell(scene, MAX_MOTE_NEAR_COUNT, MOTE_NEAR_BOX_SIZE, 2.7, 0.34),
+      buildMoteShell(scene, MAX_MOTE_FAR_COUNT, MOTE_FAR_BOX_SIZE, 2.2, 0.24)
+    );
+
+    // 1c. Hyperspace Tunnel Star-Lines (activated during 3s jump countdown)
     this.tunnelSeeds = new Float32Array(HYPERSPACE_LINE_COUNT * 4);
     this.tunnelPositions = new Float32Array(HYPERSPACE_LINE_COUNT * 6);
     for (let i = 0; i < HYPERSPACE_LINE_COUNT; i++) {
@@ -199,10 +607,7 @@ export class ParticleField {
     this.hyperspaceLines.visible = false;
     scene.add(this.hyperspaceLines);
 
-    // 2. Distant Twinkling Starfield Sphere
-    const starCount = 1400;
-    const starPos = new Float32Array(starCount * 3);
-    const starColors = new Float32Array(starCount * 3);
+    // 2. Three Concentric Layered Parallax Star Spheres + Paired Cruise/Jump Streak Lines
     const palette = [
       new THREE.Color(0xe2e8f0),
       new THREE.Color(0xbae6fd),
@@ -210,40 +615,103 @@ export class ParticleField {
       new THREE.Color(0xc7d2fe),
     ];
 
-    for (let i = 0; i < starCount; i++) {
-      const u = Math.random();
-      const v = Math.random();
-      const theta = 2 * Math.PI * u;
-      const phi = Math.acos(2 * v - 1);
-      // Place starfield far beyond all planetary orbits (90km..118km < camera.far 160km)
-      const r = 90000 + Math.random() * 28000;
-      starPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
-      starPos[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
-      starPos[i * 3 + 2] = r * Math.cos(phi);
+    for (let layerIdx = 0; layerIdx < 3; layerIdx++) {
+      const maxCount = MAX_STAR_LAYER_COUNTS[layerIdx];
+      const baseRadius = STAR_LAYER_RADII[layerIdx];
+      const parallax = STAR_LAYER_PARALLAX[layerIdx];
 
-      const c = palette[i % palette.length];
-      const brightness = 0.45 + Math.random() * 0.55;
-      starColors[i * 3] = c.r * brightness;
-      starColors[i * 3 + 1] = c.g * brightness;
-      starColors[i * 3 + 2] = c.b * brightness;
+      const starPos = new Float32Array(maxCount * 3);
+      const starColors = new Float32Array(maxCount * 3);
+      const starPhases = new Float32Array(maxCount);
+      const starMags = new Float32Array(maxCount);
+
+      const streakPos = new Float32Array(maxCount * 6);
+      const streakColors = new Float32Array(maxCount * 6);
+      const streakTailFlag = new Float32Array(maxCount * 2);
+
+      for (let i = 0; i < maxCount; i++) {
+        const u = Math.random();
+        const v = Math.random();
+        const theta = 2 * Math.PI * u;
+        const phi = Math.acos(2 * v - 1);
+        const r = baseRadius + (Math.random() - 0.5) * 9000;
+        const sx = r * Math.sin(phi) * Math.cos(theta);
+        const sy = r * Math.sin(phi) * Math.sin(theta);
+        const sz = r * Math.cos(phi);
+
+        starPos[i * 3] = sx;
+        starPos[i * 3 + 1] = sy;
+        starPos[i * 3 + 2] = sz;
+
+        const c = palette[(i + layerIdx) % palette.length];
+        const brightness = (0.48 + Math.random() * 0.52) * (1 - layerIdx * 0.08);
+        const cr = c.r * brightness;
+        const cg = c.g * brightness;
+        const cb = c.b * brightness;
+
+        starColors[i * 3] = cr;
+        starColors[i * 3 + 1] = cg;
+        starColors[i * 3 + 2] = cb;
+        starPhases[i] = Math.random() * Math.PI * 2;
+        starMags[i] = 0.72 + Math.random() * 0.56;
+
+        // Paired streak line endpoints share the exact same sky coordinates
+        streakPos[i * 6] = sx;
+        streakPos[i * 6 + 1] = sy;
+        streakPos[i * 6 + 2] = sz;
+        streakPos[i * 6 + 3] = sx;
+        streakPos[i * 6 + 4] = sy;
+        streakPos[i * 6 + 5] = sz;
+
+        streakColors[i * 6] = cr;
+        streakColors[i * 6 + 1] = cg;
+        streakColors[i * 6 + 2] = cb;
+        streakColors[i * 6 + 3] = cr;
+        streakColors[i * 6 + 4] = cg;
+        streakColors[i * 6 + 5] = cb;
+
+        streakTailFlag[i * 2] = 0;
+        streakTailFlag[i * 2 + 1] = 1;
+      }
+
+      const pointsGeo = new THREE.BufferGeometry();
+      pointsGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
+      pointsGeo.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
+      pointsGeo.setAttribute('aPhase', new THREE.BufferAttribute(starPhases, 1));
+      pointsGeo.setAttribute('aMag', new THREE.BufferAttribute(starMags, 1));
+
+      const pointsMat = createStarPointsMaterial(STAR_LAYER_POINT_SIZES[layerIdx]);
+      const points = new THREE.Points(pointsGeo, pointsMat);
+      points.frustumCulled = false;
+      points.renderOrder = -12 + layerIdx;
+      scene.add(points);
+
+      const streaksGeo = new THREE.BufferGeometry();
+      streaksGeo.setAttribute('position', new THREE.BufferAttribute(streakPos, 3));
+      streaksGeo.setAttribute('color', new THREE.BufferAttribute(streakColors, 3));
+      streaksGeo.setAttribute('aTailFlag', new THREE.BufferAttribute(streakTailFlag, 1));
+
+      const streaksMat = createStarStreaksMaterial();
+      const streaks = new THREE.LineSegments(streaksGeo, streaksMat);
+      streaks.frustumCulled = false;
+      streaks.visible = false;
+      streaks.renderOrder = -9 + layerIdx;
+      scene.add(streaks);
+
+      this.starLayers.push({
+        points,
+        pointsGeo,
+        pointsMat,
+        streaks,
+        streaksGeo,
+        streaksMat,
+        radius: baseRadius,
+        parallax,
+        maxCount,
+        baseStreakLen: STAR_LAYER_STREAK_LENGTHS[layerIdx],
+      });
     }
-
-    const starGeo = new THREE.BufferGeometry();
-    starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
-    starGeo.setAttribute('color', new THREE.BufferAttribute(starColors, 3));
-    const starMat = new THREE.PointsMaterial({
-      size: 3.6,
-      sizeAttenuation: false,
-      vertexColors: true,
-      transparent: true,
-      opacity: 0.9,
-      depthWrite: false,
-      fog: false,
-    });
-    this.starPoints = new THREE.Points(starGeo, starMat);
-    this.starPoints.frustumCulled = false;
-    this.starPoints.renderOrder = -10;
-    scene.add(this.starPoints);
+    this.starPoints = this.starLayers[0].points;
 
     // 2b. Ambient Shooting Star Streaks (periodic meteors zipping across the distant sky dome)
     this.shootingStarPositions = new Float32Array(AMBIENT_METEOR_POOL_SIZE * 6);
@@ -365,19 +833,19 @@ export class ParticleField {
     this.blackHoleOuterDiskMesh.rotation.z = 0.25;
     this.blackHoleGroup.add(this.blackHoleOuterDiskMesh);
 
-    const bhHalo = new THREE.Sprite(
+    this.bhHaloSprite = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: sunHaloTex,
         color: 0xa855f7,
         transparent: true,
-        opacity: 0.36,
+        opacity: 0.42,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
         fog: false,
       })
     );
-    bhHalo.scale.set(9200, 9200, 1);
-    this.blackHoleGroup.add(bhHalo);
+    this.bhHaloSprite.scale.set(9200, 9200, 1);
+    this.blackHoleGroup.add(this.bhHaloSprite);
     this.sunGroup.add(this.blackHoleGroup);
 
     // 3c. Spinning Pulsar + Magnetic Rings + Twin Relativistic Jet Cones
@@ -389,7 +857,7 @@ export class ParticleField {
     );
     this.pulsarGroup.add(pulsarCore);
 
-    const pulsarGlow = new THREE.Sprite(
+    this.pulsarGlowSprite = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: sunHaloTex,
         color: 0x38bdf8,
@@ -400,8 +868,8 @@ export class ParticleField {
         fog: false,
       })
     );
-    pulsarGlow.scale.set(5200, 5200, 1);
-    this.pulsarGroup.add(pulsarGlow);
+    this.pulsarGlowSprite.scale.set(5200, 5200, 1);
+    this.pulsarGroup.add(this.pulsarGlowSprite);
 
     this.pulsarBeamAxis = new THREE.Group();
     this.pulsarBeamAxis.rotation.z = 0.48;
@@ -517,6 +985,8 @@ export class ParticleField {
     this.burstMesh.instanceMatrix.needsUpdate = true;
     if (this.burstMesh.instanceColor) this.burstMesh.instanceColor.needsUpdate = true;
     scene.add(this.burstMesh);
+
+    this.setVisualQuality(isSoftwareGl ? 'low' : 'high');
   }
 
   public readonly sunCoreRadius = 1400;
@@ -524,6 +994,75 @@ export class ParticleField {
 
   public getSunWorldPosition(): THREE.Vector3 {
     return this.sunGroup.position;
+  }
+
+  public setPixelRatio(pixelRatio: number): void {
+    const clamped = Math.max(1, Math.min(2, pixelRatio));
+    for (const layer of this.starLayers) {
+      layer.pointsMat.uniforms.uPixelRatio.value = clamped;
+    }
+    for (const shell of this.moteShells) {
+      shell.mat.uniforms.uPixelRatio.value = clamped;
+    }
+  }
+
+  public setVisualQuality(quality: VisualQuality): void {
+    this.visualQuality = quality;
+    const cfg = getVisualQualityConfig(quality);
+
+    this.activeDustCount = Math.min(MAX_DUST_COUNT, cfg.nearDustCount);
+    this.dustLines.geometry.setDrawRange(0, this.activeDustCount * 2);
+
+    this.activeMidDebrisCount = Math.min(MAX_MID_DEBRIS_COUNT, cfg.midDebrisCount);
+    this.midDebrisMesh.count = this.activeMidDebrisCount;
+    this.midDebrisMesh.visible = this.activeMidDebrisCount > 0;
+
+    const nearMotes = Math.min(MAX_MOTE_NEAR_COUNT, cfg.midMoteNearCount);
+    this.moteShells[0].geo.setDrawRange(0, nearMotes);
+    this.moteShells[0].points.visible = nearMotes > 0;
+
+    const farMotes = Math.min(MAX_MOTE_FAR_COUNT, cfg.midMoteFarCount);
+    this.moteShells[1].geo.setDrawRange(0, farMotes);
+    this.moteShells[1].points.visible = farMotes > 0;
+
+    for (let i = 0; i < this.starLayers.length; i++) {
+      const layer = this.starLayers[i];
+      const count = Math.min(layer.maxCount, cfg.starLayerCounts[i]);
+      layer.pointsGeo.setDrawRange(0, count);
+      layer.streaksGeo.setDrawRange(0, count * 2);
+    }
+
+    this.activeStarStreakLayers = cfg.starStreakLayers;
+    this.backdropMat.uniforms.uOctaves.value = cfg.backdropOctaves;
+    this.shootingStarsEnabled = cfg.shootingStarsEnabled;
+    this.shootingStarLines.visible = cfg.shootingStarsEnabled;
+  }
+
+  public getVisualQuality(): VisualQuality {
+    return this.visualQuality;
+  }
+
+  public setSystemBackdrop(system: StarSystem): void {
+    const pal = computeSystemBackdropPalette(system);
+    (this.backdropMat.uniforms.uBandPrimary.value as THREE.Color).setHex(pal.bandPrimaryHex);
+    (this.backdropMat.uniforms.uBandSecondary.value as THREE.Color).setHex(pal.bandSecondaryHex);
+    (this.backdropMat.uniforms.uCoreGlow.value as THREE.Color).setHex(pal.coreGlowHex);
+    this.backdropMat.uniforms.uBandIntensity.value = pal.bandIntensity;
+    this.backdropMat.uniforms.uNebulaIntensity.value = pal.nebulaIntensity;
+    this.backdropMat.uniforms.uDustContrast.value = pal.dustLaneContrast;
+    this.backdropMesh.rotation.set(pal.bandTiltX, pal.bandTiltY, pal.bandTiltZ);
+
+    // Subtly harmonize mid-depth mote tint with the system's backdrop
+    this.moteNearTint.setHex(0xcbeafe).lerp(
+      this.backdropMat.uniforms.uCoreGlow.value as THREE.Color,
+      0.24
+    );
+    this.moteFarTint.setHex(0xc7d2fe).lerp(
+      this.backdropMat.uniforms.uBandSecondary.value as THREE.Color,
+      0.32
+    );
+    (this.moteShells[0].mat.uniforms.uTint.value as THREE.Color).copy(this.moteNearTint);
+    (this.moteShells[1].mat.uniforms.uTint.value as THREE.Color).copy(this.moteFarTint);
   }
 
   public setSunAppearance(
@@ -546,7 +1085,6 @@ export class ParticleField {
   }
 
   public updateSunLightFocus(focusPos: THREE.Vector3): void {
-    // Aim directional light from the system-center Sun through focusPos so all planets & station facets get true terminator shading
     _relVel.copy(this.sunGroup.position).sub(focusPos);
     const len = _relVel.length();
     if (len > 1) {
@@ -597,54 +1135,155 @@ export class ParticleField {
   ): void {
     this.timeAccum += dt;
 
-    // Gentle living pulse on the active stellar centerpiece
+    // 0. Stellar centerpiece living motion & distant angular prominence floor
+    const sunDist = shipPos.length();
     if (this.currentStellarClass === 'standard') {
       const pulse = 1 + Math.sin(this.timeAccum * 1.45) * 0.04;
-      this.sunSprite.scale.set(5600 * pulse, 5600 * pulse, 1);
+      const innerScale = Math.max(5600 * pulse, sunDist * 0.042);
+      this.sunSprite.scale.set(innerScale, innerScale, 1);
       const outerPulse = 1 + Math.cos(this.timeAccum * 0.95) * 0.06;
-      this.sunOuterSprite.scale.set(11200 * outerPulse, 11200 * outerPulse, 1);
+      const outerScale = Math.max(11200 * outerPulse, sunDist * 0.088);
+      this.sunOuterSprite.scale.set(outerScale, outerScale, 1);
       this.sunOuterSpriteMat.opacity = 0.44 + Math.sin(this.timeAccum * 1.2) * 0.06;
     } else if (this.currentStellarClass === 'black_hole') {
       this.blackHoleDiskMesh.rotation.z += dt * 0.35;
       this.blackHoleOuterDiskMesh.rotation.y -= dt * 0.22;
+      const bhScale = Math.max(9200, sunDist * 0.095);
+      this.bhHaloSprite.scale.set(bhScale, bhScale, 1);
     } else if (this.currentStellarClass === 'pulsar') {
       this.pulsarBeamAxis.rotation.y += dt * 2.45;
+      const pulsarScale = Math.max(5200, sunDist * 0.085);
+      this.pulsarGlowSprite.scale.set(pulsarScale, pulsarScale, 1);
     }
 
-    // Keep stars centered on ship
-    this.starPoints.position.copy(shipPos);
+    // 1. Far Per-System Backdrop (micro-parallax translation only, slow drift)
+    const backdropOffset = computeStarLayerOffset(shipPos, 0.001, 2000);
+    this.backdropMesh.position.set(backdropOffset.x, backdropOffset.y, backdropOffset.z);
+    this.backdropMat.uniforms.uTime.value = this.timeAccum;
 
-    // Update periodic ambient shooting stars zipping across deep space
-    const mAttr = this.shootingStarLines.geometry.attributes.position as THREE.BufferAttribute;
-    const mArr = mAttr.array as Float32Array;
-    for (let i = 0; i < AMBIENT_METEOR_POOL_SIZE; i++) {
-      const s = this.shootingStars[i];
-      if (!s.active) {
-        s.cooldown -= dt;
-        if (s.cooldown <= 0) {
-          s.active = true;
-          s.life = 0;
-          s.maxLife = 0.65 + Math.random() * 0.7;
-          s.length = 170 + Math.random() * 160;
-          const theta = Math.random() * Math.PI * 2;
-          const phi = Math.acos(2 * Math.random() - 1);
-          const dist = 3400 + Math.random() * 4400;
-          _randDir.set(
-            Math.sin(phi) * Math.cos(theta),
-            Math.sin(phi) * Math.sin(theta),
-            Math.cos(phi)
-          );
-          s.pos.copy(shipPos).addScaledVector(_randDir, dist);
-          _tangentAlt.crossVectors(_randDir, _xAxis);
-          _tangentDir
-            .crossVectors(_randDir, _upVec)
-            .addScaledVector(_tangentAlt, Math.random() - 0.5);
-          if (_tangentDir.lengthSq() < 0.01) _tangentDir.set(1, 0.3, -0.4);
-          _tangentDir.normalize();
-          const meteorSpeed = 4600 + Math.random() * 3400;
-          s.vel.copy(_tangentDir).multiplyScalar(meteorSpeed);
-          s.tailDir.copy(_tangentDir).negate();
-        } else {
+    // 2. Layered Parallax Starfield + Smooth Cruise / Jump Star Streaks
+    _relVel.copy(shipVelocity);
+    const speed = _relVel.length();
+    if (warpBoost > 0.05 || cruiseBoost > 0.15) {
+      _travelDir.copy(shipForward).normalize();
+    } else if (speed > 1) {
+      _travelDir.copy(_relVel).divideScalar(speed);
+    } else {
+      _travelDir.copy(shipForward).normalize();
+    }
+
+    const streakIntensity = Math.min(1, cruiseBoost * 0.92 + warpBoost * 1.15);
+    const pointFade = Math.max(0.28, 1 - streakIntensity * 0.62);
+
+    for (let i = 0; i < this.starLayers.length; i++) {
+      const layer = this.starLayers[i];
+      const anchor = computeStarLayerOffset(shipPos, layer.parallax);
+      layer.points.position.set(anchor.x, anchor.y, anchor.z);
+      layer.pointsMat.uniforms.uTime.value = this.timeAccum;
+      layer.pointsMat.uniforms.uStreakFade.value = pointFade;
+
+      const showStreaks = streakIntensity > 0.02 && i < this.activeStarStreakLayers;
+      layer.streaks.visible = showStreaks;
+      if (showStreaks) {
+        layer.streaks.position.set(anchor.x, anchor.y, anchor.z);
+        const len =
+          layer.baseStreakLen * (cruiseBoost * 0.85 + warpBoost * 1.55);
+        (layer.streaksMat.uniforms.uStreakVec.value as THREE.Vector3)
+          .copy(_travelDir)
+          .multiplyScalar(-len);
+        layer.streaksMat.uniforms.uOpacity.value = Math.min(0.88, streakIntensity * (0.95 - i * 0.16));
+      }
+    }
+
+    // 3. Middle Depth Layer: GPU-wrapped Mote Shells (1500m & 3200m)
+    for (let i = 0; i < this.moteShells.length; i++) {
+      const shell = this.moteShells[i];
+      if (!shell.points.visible) continue;
+      (shell.mat.uniforms.uShipPos.value as THREE.Vector3).copy(shipPos);
+      shell.mat.uniforms.uTime.value = this.timeAccum;
+    }
+
+    // 4. Middle Depth Layer: Sparse Flat-Shaded Tumbling Debris (780m box)
+    if (this.activeMidDebrisCount > 0) {
+      for (let i = 0; i < this.activeMidDebrisCount; i++) {
+        const seed = this.midDebrisSeeds[i];
+        const px = seed.ox + seed.driftX * this.timeAccum;
+        const py = seed.oy + seed.driftY * this.timeAccum;
+        const pz = seed.oz + seed.driftZ * this.timeAccum;
+
+        let rx = ((px - shipPos.x) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
+        if (rx > MID_DEBRIS_HALF) rx -= MID_DEBRIS_BOX_SIZE;
+        let ry = ((py - shipPos.y) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
+        if (ry > MID_DEBRIS_HALF) ry -= MID_DEBRIS_BOX_SIZE;
+        let rz = ((pz - shipPos.z) % MID_DEBRIS_BOX_SIZE + MID_DEBRIS_BOX_SIZE) % MID_DEBRIS_BOX_SIZE;
+        if (rz > MID_DEBRIS_HALF) rz -= MID_DEBRIS_BOX_SIZE;
+
+        const maxAxis = Math.max(Math.abs(rx), Math.abs(ry), Math.abs(rz)) / MID_DEBRIS_HALF;
+        const edgeFade = Math.max(0, Math.min(1, (1 - maxAxis) / 0.24));
+        const distSq = rx * rx + ry * ry + rz * rz;
+        const nearFade =
+          distSq < 18 * 18 ? 0 : distSq < 46 * 46 ? (Math.sqrt(distSq) - 18) / 28 : 1;
+
+        const finalScale = seed.scale * edgeFade * nearFade;
+        _dummy.position.set(shipPos.x + rx, shipPos.y + ry, shipPos.z + rz);
+        _dummy.rotation.set(
+          seed.rotX + seed.spinX * this.timeAccum,
+          seed.rotY + seed.spinY * this.timeAccum,
+          seed.rotZ
+        );
+        _dummy.scale.setScalar(finalScale);
+        _dummy.updateMatrix();
+        this.midDebrisMesh.setMatrixAt(i, _dummy.matrix);
+      }
+      this.midDebrisMesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // 5. Ambient Shooting Stars (disabled on Low quality)
+    if (this.shootingStarsEnabled) {
+      const mAttr = this.shootingStarLines.geometry.attributes.position as THREE.BufferAttribute;
+      const mArr = mAttr.array as Float32Array;
+      for (let i = 0; i < AMBIENT_METEOR_POOL_SIZE; i++) {
+        const s = this.shootingStars[i];
+        if (!s.active) {
+          s.cooldown -= dt;
+          if (s.cooldown <= 0) {
+            s.active = true;
+            s.life = 0;
+            s.maxLife = 0.65 + Math.random() * 0.7;
+            s.length = 170 + Math.random() * 160;
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos(2 * Math.random() - 1);
+            const dist = 3400 + Math.random() * 4400;
+            _randDir.set(
+              Math.sin(phi) * Math.cos(theta),
+              Math.sin(phi) * Math.sin(theta),
+              Math.cos(phi)
+            );
+            s.pos.copy(shipPos).addScaledVector(_randDir, dist);
+            _tangentAlt.crossVectors(_randDir, _xAxis);
+            _tangentDir
+              .crossVectors(_randDir, _upVec)
+              .addScaledVector(_tangentAlt, Math.random() - 0.5);
+            if (_tangentDir.lengthSq() < 0.01) _tangentDir.set(1, 0.3, -0.4);
+            _tangentDir.normalize();
+            const meteorSpeed = 4600 + Math.random() * 3400;
+            s.vel.copy(_tangentDir).multiplyScalar(meteorSpeed);
+            s.tailDir.copy(_tangentDir).negate();
+          } else {
+            mArr[i * 6] = shipPos.x;
+            mArr[i * 6 + 1] = shipPos.y;
+            mArr[i * 6 + 2] = shipPos.z;
+            mArr[i * 6 + 3] = shipPos.x;
+            mArr[i * 6 + 4] = shipPos.y;
+            mArr[i * 6 + 5] = shipPos.z;
+            continue;
+          }
+        }
+
+        s.life += dt;
+        if (s.life >= s.maxLife) {
+          s.active = false;
+          s.cooldown = 1.6 + Math.random() * 3.8;
           mArr[i * 6] = shipPos.x;
           mArr[i * 6 + 1] = shipPos.y;
           mArr[i * 6 + 2] = shipPos.z;
@@ -653,36 +1292,21 @@ export class ParticleField {
           mArr[i * 6 + 5] = shipPos.z;
           continue;
         }
-      }
 
-      s.life += dt;
-      if (s.life >= s.maxLife) {
-        s.active = false;
-        s.cooldown = 1.6 + Math.random() * 3.8;
-        mArr[i * 6] = shipPos.x;
-        mArr[i * 6 + 1] = shipPos.y;
-        mArr[i * 6 + 2] = shipPos.z;
-        mArr[i * 6 + 3] = shipPos.x;
-        mArr[i * 6 + 4] = shipPos.y;
-        mArr[i * 6 + 5] = shipPos.z;
-        continue;
+        s.pos.addScaledVector(s.vel, dt);
+        const fade = Math.sin((s.life / s.maxLife) * Math.PI);
+        const streakLen = s.length * fade;
+        mArr[i * 6] = s.pos.x;
+        mArr[i * 6 + 1] = s.pos.y;
+        mArr[i * 6 + 2] = s.pos.z;
+        mArr[i * 6 + 3] = s.pos.x + s.tailDir.x * streakLen;
+        mArr[i * 6 + 4] = s.pos.y + s.tailDir.y * streakLen;
+        mArr[i * 6 + 5] = s.pos.z + s.tailDir.z * streakLen;
       }
-
-      s.pos.addScaledVector(s.vel, dt);
-      const fade = Math.sin((s.life / s.maxLife) * Math.PI);
-      const streakLen = s.length * fade;
-      mArr[i * 6] = s.pos.x;
-      mArr[i * 6 + 1] = s.pos.y;
-      mArr[i * 6 + 2] = s.pos.z;
-      mArr[i * 6 + 3] = s.pos.x + s.tailDir.x * streakLen;
-      mArr[i * 6 + 4] = s.pos.y + s.tailDir.y * streakLen;
-      mArr[i * 6 + 5] = s.pos.z + s.tailDir.z * streakLen;
+      mAttr.needsUpdate = true;
     }
-    mAttr.needsUpdate = true;
 
-    // Update wrapping space dust streaks relative to ship position (dramatically stretched in Cruise Drive)
-    _relVel.copy(shipVelocity);
-    const speed = _relVel.length();
+    // 6. Near Space Dust Streaks wrapping around player ship
     const normalStreak = Math.max(0.55, Math.min(18, speed * 0.075));
     const streakLen = normalStreak + cruiseBoost * 42 + warpBoost * 46;
     this.dustMat.opacity = 0.42 + cruiseBoost * 0.4;
@@ -699,7 +1323,7 @@ export class ParticleField {
     const posAttr = this.dustLines.geometry.attributes.position as THREE.BufferAttribute;
     const arr = posAttr.array as Float32Array;
 
-    for (let i = 0; i < DUST_COUNT; i++) {
+    for (let i = 0; i < this.activeDustCount; i++) {
       const ox = this.dustOrigins[i * 3];
       const oy = this.dustOrigins[i * 3 + 1];
       const oz = this.dustOrigins[i * 3 + 2];
@@ -724,7 +1348,7 @@ export class ParticleField {
     }
     posAttr.needsUpdate = true;
 
-    // Update Hyperspace Tunnel streaking star-lines during countdown
+    // 7. Hyperspace Tunnel streaking star-lines during countdown
     if (warpBoost > 0.01) {
       this.hyperspaceLines.visible = true;
       this.hyperspaceLines.position.copy(shipPos);
@@ -765,7 +1389,7 @@ export class ParticleField {
       this.hyperspaceLines.visible = false;
     }
 
-    // Update pooled burst particles
+    // 8. Pooled burst particles
     let anyBurstChanged = false;
     for (let i = 0; i < EXPLOSION_POOL_SIZE; i++) {
       const p = this.burstPool[i];

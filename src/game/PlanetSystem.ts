@@ -1,11 +1,18 @@
 import * as THREE from 'three';
-import { attachFacetOutlines, createFlatMaterial } from './LowPolyHelpers';
+import {
+  attachFacetOutlines,
+  createDistantCueTexture,
+  createFlatMaterial,
+} from './LowPolyHelpers';
+import { computeLandmarkCueOpacityAndScale } from './spaceDepth';
 import type { PlanetSpec, SystemLayoutPlan } from './systemLayout';
 
 interface PlanetRuntime {
   spec: PlanetSpec;
   group: THREE.Group;
   bodyMesh: THREE.Mesh;
+  cueSprite: THREE.Sprite;
+  cueMat: THREE.SpriteMaterial;
   moonPivot: THREE.Group | null;
   moonMesh: THREE.Mesh | null;
   spinSpeed: number;
@@ -227,10 +234,12 @@ export class PlanetSystem {
 
   private beaconStrobeMat: THREE.MeshStandardMaterial | null = null;
   private beaconRingMat: THREE.MeshStandardMaterial | null = null;
+  private readonly distantCueTex: THREE.CanvasTexture;
   private disposables: Array<{ dispose: () => void }> = [];
   private elapsed = 0;
 
   constructor(layout: SystemLayoutPlan) {
+    this.distantCueTex = createDistantCueTexture();
     this.reset(layout);
   }
 
@@ -278,12 +287,33 @@ export class PlanetSystem {
         this.disposables.push(mGeo, mMat);
       }
 
+      const cueColor = new THREE.Color(spec.atmosphereColorHex).lerp(
+        new THREE.Color(spec.primaryColorHex),
+        0.28
+      );
+      const cueMat = new THREE.SpriteMaterial({
+        map: this.distantCueTex,
+        color: cueColor,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        fog: false,
+      });
+      const cueSprite = new THREE.Sprite(cueMat);
+      cueSprite.visible = false;
+      cueSprite.scale.setScalar(spec.radius * 2.8);
+      built.group.add(cueSprite);
+      this.disposables.push(cueMat);
+
       this.group.add(built.group);
       this.disposables.push(...built.disposables);
       this.planets.push({
         spec,
         group: built.group,
         bodyMesh: built.bodyMesh,
+        cueSprite,
+        cueMat,
         moonPivot,
         moonMesh,
         spinSpeed: spec.archetype === 'gas_giant' ? 0.018 : 0.011,
@@ -460,7 +490,7 @@ export class PlanetSystem {
     }
   }
 
-  public update(dt: number): void {
+  public update(dt: number, cameraPos?: THREE.Vector3): void {
     this.elapsed += dt;
 
     for (const p of this.planets) {
@@ -468,6 +498,23 @@ export class PlanetSystem {
       if (p.moonPivot && p.moonMesh) {
         p.moonPivot.rotation.y += p.spec.moonOrbitSpeed * dt;
         p.moonMesh.rotation.y += 0.05 * dt;
+      }
+      if (cameraPos) {
+        const dist = cameraPos.distanceTo(p.group.position);
+        const cue = computeLandmarkCueOpacityAndScale({
+          distanceMeters: dist,
+          bodyRadiusMeters: p.spec.radius,
+          baseScaleMeters: p.spec.radius * 2.8,
+          nearFadeStart: p.spec.radius * 2.4,
+          nearFadeEnd: p.spec.radius * 7.2,
+          maxOpacity: p.spec.isPrimary ? 0.34 : 0.28,
+          minAngularFactor: p.spec.isPrimary ? 0.036 : 0.028,
+        });
+        p.cueSprite.visible = cue.opacity > 0.004;
+        if (p.cueSprite.visible) {
+          p.cueMat.opacity = cue.opacity;
+          p.cueSprite.scale.set(cue.scale, cue.scale, 1);
+        }
       }
     }
 

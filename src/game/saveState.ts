@@ -6,6 +6,7 @@ import {
 } from './trading';
 import { DEFAULT_SHIP_ID, computeShipCapacities, isShipClassId } from './ships';
 import { isHudThemeId } from './themes';
+import { isVisualQuality } from './spaceDepth';
 import type {
   CameraMode,
   CargoManifest,
@@ -17,6 +18,7 @@ import type {
   StarSystem,
   TradingState,
   VisitedMarketRecord,
+  VisualQuality,
 } from './types';
 
 export const LEGACY_SAVE_STORAGE_KEY = 'coriolis_frontier_save_v1';
@@ -34,6 +36,7 @@ export interface PilotSettings {
   invertPitch: boolean;
   cameraMode: CameraMode;
   hudTheme: HudThemeId;
+  visualQuality: VisualQuality;
 }
 
 export const DEFAULT_PILOT_SETTINGS: PilotSettings = {
@@ -44,6 +47,7 @@ export const DEFAULT_PILOT_SETTINGS: PilotSettings = {
   invertPitch: false,
   cameraMode: 'cockpit',
   hudTheme: 'cobalt',
+  visualQuality: 'high',
 };
 
 export interface SaveGameData {
@@ -578,6 +582,9 @@ export function sanitizePilotSettings(raw: unknown): PilotSettings {
         : DEFAULT_PILOT_SETTINGS.invertPitch,
     cameraMode: data.cameraMode === 'chase' ? 'chase' : 'cockpit',
     hudTheme: isHudThemeId(data.hudTheme) ? data.hudTheme : DEFAULT_PILOT_SETTINGS.hudTheme,
+    visualQuality: isVisualQuality(data.visualQuality)
+      ? data.visualQuality
+      : DEFAULT_PILOT_SETTINGS.visualQuality,
   };
 }
 

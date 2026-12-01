@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
+import { VISUAL_QUALITY_CONFIGS, VISUAL_QUALITY_ORDER } from '../game/spaceDepth';
 import { HUD_THEMES, HUD_THEME_IDS } from '../game/themes';
-import type { HudSnapshot, HudThemeId } from '../game/types';
+import type { HudSnapshot, HudThemeId, VisualQuality } from '../game/types';
 
 interface PauseModalProps {
   hud: HudSnapshot;
@@ -13,6 +14,7 @@ interface PauseModalProps {
   onToggleMouseSteer: () => void;
   onToggleInvertPitch: () => void;
   onToggleCamera: () => void;
+  onChangeVisualQuality: (quality: VisualQuality) => void;
   onResume: () => void;
   onSaveGame: () => void;
   onRestart: () => void;
@@ -66,6 +68,7 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   onToggleMouseSteer,
   onToggleInvertPitch,
   onToggleCamera,
+  onChangeVisualQuality,
   onResume,
   onSaveGame,
   onRestart,
@@ -75,6 +78,10 @@ export const PauseModal: React.FC<PauseModalProps> = ({
   const [view, setView] = useState<'main' | 'settings'>('main');
   const [confirmReset, setConfirmReset] = useState(false);
   const volumePct = hud.muted ? 0 : Math.round(hud.volume * 100);
+  const reducedMotionActive =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-[#050811]/72 backdrop-blur-xs">
@@ -225,6 +232,52 @@ export const PauseModal: React.FC<PauseModalProps> = ({
                       {hud.cameraMode === 'cockpit' ? 'Cockpit' : 'Chase'}
                     </span>
                   </button>
+                </div>
+              </div>
+
+              {/* Visual Quality Selector */}
+              <div className="rounded-md bg-[#0b1220] border border-slate-600/60 px-3.5 py-3">
+                <div className="flex items-center justify-between gap-2 font-mono-tech text-[11px] uppercase tracking-wider mb-2.5">
+                  <span className="text-slate-400">Visual Quality</span>
+                  <div className="flex items-center gap-2.5">
+                    {reducedMotionActive && (
+                      <span className="text-[10px] text-amber-300/90">
+                        Reduced Motion Active
+                      </span>
+                    )}
+                    <span
+                      data-testid="pause-visual-quality-label"
+                      className="font-bold text-[var(--hud-accent-soft)]"
+                    >
+                      {VISUAL_QUALITY_CONFIGS[hud.visualQuality].label}
+                    </span>
+                  </div>
+                </div>
+                <div
+                  role="group"
+                  aria-label="Visual Quality"
+                  className="grid grid-cols-3 gap-2"
+                >
+                  {VISUAL_QUALITY_ORDER.map((q) => {
+                    const cfg = VISUAL_QUALITY_CONFIGS[q];
+                    const active = hud.visualQuality === q;
+                    return (
+                      <button
+                        key={q}
+                        type="button"
+                        data-testid={`pause-quality-${q}`}
+                        aria-pressed={active}
+                        onClick={() => onChangeVisualQuality(q)}
+                        className={`rounded-md px-2.5 py-2 border font-mono-tech text-[11px] uppercase tracking-wider transition-colors cursor-pointer ${
+                          active
+                            ? 'hud-btn-active font-bold'
+                            : 'bg-[#090d16] border-slate-700 text-slate-300 hover:border-slate-500'
+                        }`}
+                      >
+                        {cfg.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

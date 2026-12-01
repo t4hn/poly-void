@@ -4,6 +4,8 @@ export type CameraMode = 'cockpit' | 'chase';
 
 export type HudThemeId = 'cobalt' | 'amber' | 'emerald' | 'crimson' | 'violet';
 
+export type VisualQuality = 'low' | 'medium' | 'high';
+
 export type SecurityLevel = 'High Security' | 'Medium Security' | 'Low Security' | 'Anarchy';
 
 export type CombatRank =
@@ -262,6 +264,7 @@ export interface HudSnapshot {
   mouseSteerActive: boolean;
   gimbalLocked: boolean;
   cameraMode: CameraMode;
+  visualQuality: VisualQuality;
   muted: boolean;
   volume: number;
   voiceEnabled: boolean;

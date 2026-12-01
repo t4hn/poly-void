@@ -59,6 +59,7 @@ import {
   type SystemLayoutPlan,
 } from './systemLayout';
 import { DEFAULT_SHIP_ID, getShipClassSpec } from './ships';
+import { getVisualQualityConfig } from './spaceDepth';
 import { createDefaultUpgrades } from './trading';
 import { getHudTheme } from './themes';
 import type { PilotSettings } from './saveState';
@@ -76,6 +77,7 @@ import type {
   ShipUpgrades,
   StarSystem,
   TargetInfo,
+  VisualQuality,
 } from './types';
 
 const _fwd = new THREE.Vector3();
@@ -83,6 +85,8 @@ const _right = new THREE.Vector3();
 const _up = new THREE.Vector3();
 const _toTarget = new THREE.Vector3();
 const _proj = new THREE.Vector3();
+const _titleVel = new THREE.Vector3(0, 0, -18);
+const _titleFwd = new THREE.Vector3(0, 0, -1);
 
 export interface SpaceSimCallbacks {
   onHudUpdate: (snapshot: HudSnapshot) => void;
@@ -132,6 +136,15 @@ export class SpaceSimEngine {
   private starMapOpen = false;
   private nexusOpen = false;
   private cameraMode: CameraMode = 'cockpit';
+  private visualQuality: VisualQuality = 'high';
+  private reducedMotion = false;
+  private reducedMotionQuery: MediaQueryList | null = null;
+  private readonly onReducedMotionChange = (e: MediaQueryListEvent) => {
+    this.reducedMotion = e.matches;
+    if (this.reducedMotion) {
+      this.trauma = 0;
+    }
+  };
   private credits = 100.0;
   private cargoUsed = 0;
   private cargoCapacity = 20;
@@ -262,7 +275,14 @@ export class SpaceSimEngine {
     this.scene.add(this.oddities.group);
 
     this.particles = new ParticleField(this.scene, this.isSoftwareGl);
+    this.particles.setPixelRatio(this.renderer.getPixelRatio());
     this.applySystemLayout(initialSystem, true);
+
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+      this.reducedMotion = this.reducedMotionQuery.matches;
+      this.reducedMotionQuery.addEventListener?.('change', this.onReducedMotionChange);
+    }
 
     if (initialSettings) {
       this.applyPilotSettings(initialSettings);
@@ -324,6 +344,7 @@ export class SpaceSimEngine {
       system.sunLightHex,
       system.stellarClass
     );
+    this.particles.setSystemBackdrop(system);
     this.particles.updateSunLightFocus(this.station.group.position);
 
     if (resetShipToArrival) {
@@ -419,6 +440,7 @@ export class SpaceSimEngine {
         meta.system.sunLightHex,
         meta.system.stellarClass
       );
+      this.particles.setSystemBackdrop(meta.system);
     }
     this.emitHudSnapshot();
   }
@@ -448,11 +470,26 @@ export class SpaceSimEngine {
     this.ship.invertPitch = settings.invertPitch;
     this.mouseSteerEnabled = settings.mouseSteerEnabled;
     this.cameraMode = settings.cameraMode;
+    this.applyVisualQualityInternal(settings.visualQuality);
     this.audio.setVolume(settings.volume);
     this.audio.setMuted(settings.muted);
     this.computer.setEnabled(settings.voiceEnabled);
     this.computer.setAudioState(settings.muted, settings.volume);
     this.radar.setAccentRgb(getHudTheme(settings.hudTheme).accentRgb);
+    this.emitHudSnapshot();
+  }
+
+  private applyVisualQualityInternal(quality: VisualQuality): void {
+    this.visualQuality = quality;
+    this.particles.setVisualQuality(quality);
+    const prCap = getVisualQualityConfig(quality).pixelRatioCap;
+    const targetPr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, prCap);
+    this.renderer.setPixelRatio(targetPr);
+    this.particles.setPixelRatio(targetPr);
+  }
+
+  public setVisualQuality(quality: VisualQuality): void {
+    this.applyVisualQualityInternal(quality);
     this.emitHudSnapshot();
   }
 
@@ -1297,8 +1334,8 @@ export class SpaceSimEngine {
 
   private stepSimulation(dt: number): void {
     if (this.phase !== 'paused') {
-      this.station.update(dt);
-      this.planetSystem.update(dt);
+      this.station.update(dt, this.camera.position);
+      this.planetSystem.update(dt, this.camera.position);
     }
 
     if (this.alertTimer > 0) {
@@ -1335,8 +1372,8 @@ export class SpaceSimEngine {
       this.particles.update(
         dt,
         this.camera.position,
-        new THREE.Vector3(0, 0, -18),
-        new THREE.Vector3(0, 0, -1)
+        _titleVel,
+        _titleFwd
       );
       return;
     }
@@ -1392,7 +1429,8 @@ export class SpaceSimEngine {
           this.trauma = Math.min(0.32, this.trauma + (this.ship.pulseLaserMk2 ? 0.14 : 0.1));
         },
         warpBoost,
-        gimbalTarget?.leadWorld ?? null
+        gimbalTarget?.leadWorld ?? null,
+        this.reducedMotion
       );
 
       // Detect throttle-down or X key dropping Supercruise inside ShipController
@@ -1420,14 +1458,16 @@ export class SpaceSimEngine {
         }
       }
 
-      if (input.throttleUp && this.ship.throttle > 0.32) {
-        this.trauma = Math.min(0.22, this.trauma + 0.85 * dt);
-      }
-      if (this.ship.cruiseBlend > 0.15) {
-        this.trauma = Math.min(0.2, this.trauma + this.ship.cruiseBlend * 0.42 * dt);
-      }
-      if (warpBoost > 0.12) {
-        this.trauma = Math.min(0.36, this.trauma + warpBoost * 1.1 * dt);
+      if (!this.reducedMotion) {
+        if (input.throttleUp && this.ship.throttle > 0.32) {
+          this.trauma = Math.min(0.22, this.trauma + 0.85 * dt);
+        }
+        if (this.ship.cruiseBlend > 0.15) {
+          this.trauma = Math.min(0.2, this.trauma + this.ship.cruiseBlend * 0.42 * dt);
+        }
+        if (warpBoost > 0.12) {
+          this.trauma = Math.min(0.36, this.trauma + warpBoost * 1.1 * dt);
+        }
       }
       this.audio.updateThruster(Math.abs(this.ship.throttle), true, this.ship.cruiseBlend);
       this.asteroids.update(dt);
@@ -1456,10 +1496,12 @@ export class SpaceSimEngine {
 
     if (this.trauma > 0) {
       this.trauma = Math.max(0, this.trauma - 2.1 * dt);
-      const shake = this.trauma * this.trauma * 0.045;
-      this.camera.rotateX((Math.random() * 2 - 1) * shake);
-      this.camera.rotateY((Math.random() * 2 - 1) * shake);
-      this.camera.rotateZ((Math.random() * 2 - 1) * shake * 1.4);
+      if (!this.reducedMotion) {
+        const shake = this.trauma * this.trauma * 0.045;
+        this.camera.rotateX((Math.random() * 2 - 1) * shake);
+        this.camera.rotateY((Math.random() * 2 - 1) * shake);
+        this.camera.rotateZ((Math.random() * 2 - 1) * shake * 1.4);
+      }
     }
 
     // Planet Atmosphere / Surface Boundary Repulsion
@@ -2639,6 +2681,7 @@ export class SpaceSimEngine {
       mouseSteerActive: Boolean(mouseSteer && !mouseSteer.inDeadzone),
       gimbalLocked: Boolean(gimbalTarget?.gimbalLocked),
       cameraMode: this.cameraMode,
+      visualQuality: this.visualQuality,
       muted: this.audio.isMuted(),
       volume: this.audio.getVolume(),
       voiceEnabled: this.computer.isEnabled(),
@@ -2655,6 +2698,7 @@ export class SpaceSimEngine {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
+    this.reducedMotionQuery?.removeEventListener?.('change', this.onReducedMotionChange);
     this.cleanupListeners();
     this.computer.stop();
     this.audio.dispose();

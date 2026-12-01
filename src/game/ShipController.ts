@@ -10,6 +10,7 @@ import {
 } from './flightMath';
 import { attachFacetOutlines, createFlatMaterial } from './LowPolyHelpers';
 import { DEFAULT_SHIP_ID, getShipClassSpec } from './ships';
+import { BASE_CAMERA_FOV, computeHighSpeedCameraEffects } from './spaceDepth';
 import type { CameraMode, ShipClassId, ShipClassSpec, ShipUpgrades } from './types';
 
 export interface LaserBolt {
@@ -102,6 +103,7 @@ export class ShipController {
   private swayRoll = 0;
   private swayPitch = 0;
   private swayYaw = 0;
+  private highSpeedSwayTime = 0;
   private recoilZ = 0;
   private fireCooldownTimer = 0;
   private muzzleFlashTimer = 0;
@@ -939,8 +941,10 @@ export class ShipController {
     cameraMode: CameraMode,
     onFire?: () => void,
     warpBoost = 0,
-    gimbalLeadTarget?: THREE.Vector3 | null
+    gimbalLeadTarget?: THREE.Vector3 | null,
+    reducedMotion = false
   ): void {
+    this.highSpeedSwayTime += dt;
     // 1. Throttle control (Cruise Drive locks throttle to 100% until throttled down or dropped)
     if (this.cruiseActive) {
       if (input.zeroThrottleJustPressed || input.throttleDown) {
@@ -1089,10 +1093,19 @@ export class ShipController {
       bolt.mesh.position.copy(bolt.pos);
     }
 
-    // 6. Camera positioning & subtle tactile cockpit sway/banking
+    // 6. Camera positioning & subtle tactile cockpit sway/banking + high-speed sway/FOV
     this.swayRoll = dampScalar(this.swayRoll, -this.rollRate * 0.045, 9, dt);
     this.swayPitch = dampScalar(this.swayPitch, -this.pitchRate * 0.032, 9, dt);
     this.swayYaw = dampScalar(this.swayYaw, -this.yawRate * 0.035, 9, dt);
+
+    const speedFx = computeHighSpeedCameraEffects({
+      speedMps: this.velocity.length(),
+      maxSpeedMps: this.maxSpeedMps,
+      cruiseBlend: this.cruiseBlend,
+      warpBoost,
+      timeAccum: this.highSpeedSwayTime,
+      reducedMotion,
+    });
 
     if (cameraMode === 'cockpit') {
       this.shipModel.visible = false;
@@ -1100,9 +1113,9 @@ export class ShipController {
 
       camera.position.copy(this.position);
       camera.quaternion.copy(this.quaternion);
-      camera.rotateX(this.swayPitch);
-      camera.rotateY(this.swayYaw);
-      camera.rotateZ(this.swayRoll);
+      camera.rotateX(this.swayPitch + speedFx.swayPitch);
+      camera.rotateY(this.swayYaw + speedFx.swayYaw);
+      camera.rotateZ(this.swayRoll + speedFx.swayRoll);
 
       this.cockpitRig.position.copy(camera.position);
       this.cockpitRig.quaternion.copy(camera.quaternion);
@@ -1115,20 +1128,23 @@ export class ShipController {
       this.cockpitRig.visible = false;
 
       this.getUp(_up);
+      this.getRight(_right);
       _chasePos
         .copy(this.position)
         .addScaledVector(_forward, -this.shipSpec.chaseDistance)
-        .addScaledVector(_up, this.shipSpec.chaseHeight);
+        .addScaledVector(_up, this.shipSpec.chaseHeight + speedFx.chaseVertical)
+        .addScaledVector(_right, speedFx.chaseLateral);
       camera.position.lerp(_chasePos, 1 - Math.exp(-10 * dt));
       _lookPoint.copy(this.position).addScaledVector(_forward, 45);
       camera.lookAt(_lookPoint);
+      if (Math.abs(speedFx.swayRoll) > 0.0001) {
+        camera.rotateZ(speedFx.swayRoll * 0.85);
+      }
     }
 
-    // Subtle speed, Cruise Drive, & hyperspace tunnel FOV kick
-    const speedRatio = Math.min(1, this.velocity.length() / this.maxSpeedMps);
-    const targetFov = 66 + speedRatio * 7 + this.cruiseBlend * 11 + warpBoost * 14;
-    if (Math.abs(camera.fov - targetFov) > 0.05) {
-      camera.fov = dampScalar(camera.fov, targetFov, 7, dt);
+    // Subtle speed, Cruise Drive, & hyperspace FOV widening (disabled under reduced motion)
+    if (Math.abs(camera.fov - speedFx.targetFov) > 0.04) {
+      camera.fov = dampScalar(camera.fov, speedFx.targetFov, 5.5, dt);
       camera.updateProjectionMatrix();
     }
   }
@@ -1196,6 +1212,11 @@ export class ShipController {
       camera.position.lerp(_chasePos, 1 - Math.exp(-10 * dt));
       _lookPoint.copy(this.position).addScaledVector(_forward, 45);
       camera.lookAt(_lookPoint);
+    }
+
+    if (Math.abs(camera.fov - BASE_CAMERA_FOV) > 0.04) {
+      camera.fov = dampScalar(camera.fov, BASE_CAMERA_FOV, 5.5, dt);
+      camera.updateProjectionMatrix();
     }
   }
 }
