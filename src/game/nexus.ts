@@ -8,6 +8,7 @@ import {
 } from './factions';
 import { CRUISE_SPEED_MULTIPLIER } from './flightMath';
 import { distanceLY, type MultiHopRoutePlan } from './galaxy';
+import { sanitizeCaptainName, sanitizeShipCustomName } from './identity';
 import { getVisibleSystemPhenomena } from './phenomena';
 import { formatStarTypeLabel } from './starCatalog';
 import {
@@ -115,6 +116,8 @@ export interface NexusFactionStandingEntry {
 export interface NexusOverviewData {
   vesselInfo: {
     shipName: string;
+    customShipName: string;
+    captainName: string;
     shipClassName: string;
     shipRole: string;
     locationLabel: string;
@@ -142,6 +145,7 @@ export interface NexusOverviewData {
     powerCapacitorSupported: false;
   };
   pilotInfo: {
+    captainName: string;
     credits: number;
     combatRank: CombatRank;
     pirateKills: number;
@@ -198,6 +202,8 @@ export interface NexusShipDetailsData {
   identification: {
     shipId: ShipClassId;
     shipName: string;
+    customShipName: string;
+    captainName: string;
     role: string;
     description: string;
     basePrice: number;
@@ -448,9 +454,16 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
     };
   });
 
+  const resolvedCaptainName = sanitizeCaptainName(trading.captainName ?? hud.captainName);
+  const resolvedCustomShipName = sanitizeShipCustomName(
+    trading.customShipName ?? hud.customShipName
+  );
+
   return {
     vesselInfo: {
       shipName: hud.shipName,
+      customShipName: resolvedCustomShipName,
+      captainName: resolvedCaptainName,
       shipClassName: spec.name,
       shipRole: spec.role,
       locationLabel: hud.isDocked
@@ -480,6 +493,7 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
       powerCapacitorSupported: false,
     },
     pilotInfo: {
+      captainName: resolvedCaptainName,
       credits: Math.round(trading.credits * 10) / 10,
       combatRank: rankProgress.rank,
       pirateKills: rankProgress.kills,
@@ -613,6 +627,8 @@ export function selectNexusShipDetails(
     identification: {
       shipId: spec.id,
       shipName: spec.name,
+      customShipName: sanitizeShipCustomName(trading.customShipName ?? hud.customShipName),
+      captainName: sanitizeCaptainName(trading.captainName ?? hud.captainName),
       role: spec.role,
       description: spec.description,
       basePrice: spec.price,

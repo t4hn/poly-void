@@ -11,6 +11,7 @@ import {
   getShipTradeInQuote,
   isShipSoldAtSystem,
 } from './ships';
+import { sanitizeCaptainName, sanitizeShipCustomName } from './identity';
 import type {
   CargoManifest,
   CombatRank,
@@ -226,7 +227,10 @@ export function recordVisitedMarket(
   };
 }
 
-export function createInitialTradingState(system: StarSystem): TradingState {
+export function createInitialTradingState(
+  system: StarSystem,
+  identity?: { captainName?: string; customShipName?: string }
+): TradingState {
   const upgrades = createDefaultUpgrades();
   const initialMarket = createStationMarket(system, 1);
   const capacities = computeShipCapacities(DEFAULT_SHIP_ID, upgrades);
@@ -241,6 +245,8 @@ export function createInitialTradingState(system: StarSystem): TradingState {
     maxHull: capacities.maxHull,
     pirateKills: 0,
     shipId: DEFAULT_SHIP_ID,
+    captainName: sanitizeCaptainName(identity?.captainName),
+    customShipName: sanitizeShipCustomName(identity?.customShipName),
     upgrades,
     systemId: system.id,
     systemName: system.name,

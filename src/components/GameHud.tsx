@@ -5,6 +5,7 @@ import {
   formatDistance,
   MOUSE_DEADZONE_PX,
 } from '../game/flightMath';
+import { formatCommanderCallsign } from '../game/identity';
 import type { HudSnapshot } from '../game/types';
 
 interface GameHudProps {
@@ -700,11 +701,20 @@ export const GameHud: React.FC<GameHudProps> = ({
       <div className="fixed z-30 top-4 left-4 flex flex-col gap-1.5 pointer-events-auto w-[360px] max-w-[calc(100vw-2rem)]">
         <div className="rounded-lg bg-[#090d16]/82 border hud-panel overflow-hidden">
           <div className="flex items-center justify-between gap-2 px-3 py-1 border-b border-slate-700/55 bg-[#060a14]/70 font-mono-tech text-[10px] uppercase tracking-[0.14em]">
-            <span data-testid="hud-ship-name" className="text-slate-200 font-semibold truncate">
-              {hud.shipName}
-            </span>
+            <div className="flex items-center gap-1.5 min-w-0 truncate">
+              <span
+                data-testid="hud-ship-custom-name"
+                className="text-slate-100 font-semibold truncate"
+              >
+                {hud.customShipName}
+              </span>
+              <span className="text-slate-500 shrink-0">·</span>
+              <span data-testid="hud-ship-name" className="text-slate-400 shrink-0">
+                {hud.shipName}
+              </span>
+            </div>
             <span className="text-slate-400 shrink-0 tabular-nums">
-              {hud.maxFuel.toFixed(1)} LY Drive
+              {hud.maxFuel.toFixed(1)} LY
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 px-3 py-2">
@@ -794,18 +804,27 @@ export const GameHud: React.FC<GameHudProps> = ({
           </div>
           <div className="flex items-center justify-between gap-2 px-3 py-1 border-t border-slate-700/55 bg-[#060a14]/70">
             <span
-              data-testid="hud-system-faction"
-              className="font-semibold truncate"
-              style={{ color: getFactionSpec(hud.currentSystemFaction).badgeColorCss }}
+              data-testid="hud-captain-name"
+              className="text-slate-200 font-semibold truncate"
             >
-              {hud.currentSystemFaction}
+              {formatCommanderCallsign(hud.captainName)}
             </span>
-            <span
-              data-testid="hud-station-archetype"
-              className="text-slate-400 shrink-0 whitespace-nowrap"
-            >
-              {getStationArchetypeLabel(hud.currentStationArchetype)}
-            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span
+                data-testid="hud-system-faction"
+                className="font-semibold truncate max-w-[140px]"
+                style={{ color: getFactionSpec(hud.currentSystemFaction).badgeColorCss }}
+              >
+                {hud.currentSystemFaction}
+              </span>
+              <span className="text-slate-600">·</span>
+              <span
+                data-testid="hud-station-archetype"
+                className="text-slate-400 whitespace-nowrap"
+              >
+                {getStationArchetypeLabel(hud.currentStationArchetype)}
+              </span>
+            </div>
           </div>
         </div>
 

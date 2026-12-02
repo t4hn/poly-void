@@ -8,8 +8,9 @@ import { GalaxyMapModal } from './components/GalaxyMapModal';
 import { GameHud } from './components/GameHud';
 import { NexusOverlay } from './components/NexusOverlay';
 import { EscapePodModal, GameOverModal, PauseModal } from './components/StatusModals';
-import { TitleOverlay } from './components/TitleOverlay';
+import { TitleOverlay, type NewCareerConfig } from './components/TitleOverlay';
 import { type SaleToast, TradingModal } from './components/TradingModal';
+import { sanitizeCaptainName, sanitizeShipCustomName } from './game/identity';
 import type { NexusSectionId } from './game/nexus';
 import { SpaceSimEngine } from './game/SpaceSimEngine';
 import { getCombatRankProgress } from './game/combat';
@@ -28,6 +29,7 @@ import {
   distanceLY,
   generateGalaxySector,
   planMultiHopRoute,
+  rollRandomSectorSeed,
 } from './game/galaxy';
 import { getFactionStanding } from './game/factions';
 import { COMMERCIAL_DESTRUCTION_REP_PENALTY } from './game/commercial';
@@ -38,6 +40,7 @@ import {
   LEGACY_SETTINGS_STORAGE_KEY,
   loadGameFromStorage,
   loadSettingsFromStorage,
+  readSavedSectorSeed,
   saveGameToStorage,
   saveSettingsToStorage,
   SETTINGS_STORAGE_KEY,
@@ -126,6 +129,8 @@ function createInitialHud(
     sunDistanceMeters: 40000,
     shipId: initialShip.id,
     shipName: initialShip.name,
+    captainName: sanitizeCaptainName(initialTrading.captainName),
+    customShipName: sanitizeShipCustomName(initialTrading.customShipName),
     upgrades: { ...initialTrading.upgrades },
     asteroidsCleared: 0,
     pirateKills: initialTrading.pirateKills,
@@ -166,48 +171,58 @@ function createInitialHud(
 }
 
 export default function App() {
-  const galaxySector = useMemo(() => generateGalaxySector(1984), []);
-  const defaultSystem = galaxySector[0];
-
   const initialSession = useMemo(() => {
     const params =
       typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     if (params?.get('reset') === '1') {
       clearSavedGame();
     }
-    const restored = loadGameFromStorage(galaxySector);
-    if (restored) {
-      const hasBoard =
-        restored.trading.availableContracts &&
-        restored.trading.availableContracts.length > 0 &&
-        restored.trading.contractsSystemId === restored.system.id;
-      const hydratedTrading = hasBoard
-        ? restored.trading
-        : refreshBulletinBoardForDocking(restored.trading, restored.system, galaxySector, 1);
-      return {
-        trading: hydratedTrading,
-        system: restored.system,
-        savedAt: restored.savedAt,
-        hasSavedLog: true,
-      };
+
+    const savedSeed = readSavedSectorSeed();
+    if (savedSeed !== null) {
+      const savedSector = generateGalaxySector(savedSeed);
+      const restored = loadGameFromStorage(savedSector);
+      if (restored) {
+        const hasBoard =
+          restored.trading.availableContracts &&
+          restored.trading.availableContracts.length > 0 &&
+          restored.trading.contractsSystemId === restored.system.id;
+        const hydratedTrading = hasBoard
+          ? restored.trading
+          : refreshBulletinBoardForDocking(restored.trading, restored.system, savedSector, 1);
+        return {
+          sectorSeed: savedSeed,
+          sector: savedSector,
+          trading: hydratedTrading,
+          system: restored.system,
+          savedAt: restored.savedAt,
+          hasSavedLog: true,
+        };
+      }
     }
-    const fresh = createInitialTradingState(defaultSystem);
+
+    const freshSeed = rollRandomSectorSeed();
+    const freshSector = generateGalaxySector(freshSeed);
+    const freshDefault = freshSector[0];
+    const fresh = createInitialTradingState(freshDefault);
     return {
+      sectorSeed: freshSeed,
+      sector: freshSector,
       trading: {
         ...fresh,
         availableContracts: generateBulletinBoard(
-          defaultSystem,
-          galaxySector,
+          freshDefault,
+          freshSector,
           1,
           fresh.cargoCapacity
         ),
-        contractsSystemId: defaultSystem.id,
+        contractsSystemId: freshDefault.id,
       },
-      system: defaultSystem,
+      system: freshDefault,
       savedAt: null as number | null,
       hasSavedLog: false,
     };
-  }, [galaxySector, defaultSystem]);
+  }, []);
 
   const initialSettings = useMemo(() => {
     const loaded = loadSettingsFromStorage();
@@ -234,6 +249,16 @@ export default function App() {
   const engineRef = useRef<SpaceSimEngine | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
+  const [sectorSeed, setSectorSeed] = useState<number>(() => initialSession.sectorSeed);
+  const galaxySector = useMemo(
+    () =>
+      sectorSeed === initialSession.sectorSeed
+        ? initialSession.sector
+        : generateGalaxySector(sectorSeed),
+    [sectorSeed, initialSession]
+  );
+  const defaultSystem = galaxySector[0];
+
   const [trading, setTrading] = useState<TradingState>(() => initialSession.trading);
   const [hud, setHud] = useState<HudSnapshot>(() =>
     createInitialHud(initialSession.system, initialSession.trading, initialSettings)
@@ -244,6 +269,8 @@ export default function App() {
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(initialSession.savedAt);
   const [hasSavedLog, setHasSavedLog] = useState<boolean>(initialSession.hasSavedLog);
+  const [titleView, setTitleView] = useState<'title' | 'create'>('title');
+  const [draftSeed, setDraftSeed] = useState<number>(() => initialSession.sectorSeed);
   const [starMapOpen, setStarMapOpen] = useState(false);
   const [nexusOpen, setNexusOpen] = useState(false);
   const [nexusSection, setNexusSection] = useState<NexusSectionId>('overview');
@@ -257,6 +284,12 @@ export default function App() {
   const marketSeedRef = useRef(1);
   const tradingRef = useRef(trading);
   tradingRef.current = trading;
+  const galaxySectorRef = useRef(galaxySector);
+  galaxySectorRef.current = galaxySector;
+  const defaultSystemRef = useRef(defaultSystem);
+  defaultSystemRef.current = defaultSystem;
+  const sectorSeedRef = useRef(sectorSeed);
+  sectorSeedRef.current = sectorSeed;
   const routeDestinationIdRef = useRef<string | null>(routeDestinationId);
   routeDestinationIdRef.current = routeDestinationId;
 
@@ -264,6 +297,12 @@ export default function App() {
     () => galaxySector.find((s) => s.id === trading.systemId) ?? defaultSystem,
     [galaxySector, defaultSystem, trading.systemId]
   );
+
+  const previewSector = useMemo(
+    () => (draftSeed === sectorSeed ? galaxySector : generateGalaxySector(draftSeed)),
+    [draftSeed, sectorSeed, galaxySector]
+  );
+  const previewSystem = previewSector[0];
 
   const selectedMapSystem = useMemo(
     () =>
@@ -316,46 +355,46 @@ export default function App() {
     return null;
   }, [activeRoutePlan, selectedMapSystem, currentSystem, trading.maxFuel]);
 
-  const persistSave = useCallback(
-    (nextState: TradingState) => {
-      const sys = galaxySector.find((s) => s.id === nextState.systemId) ?? defaultSystem;
-      const saved = saveGameToStorage(nextState, sys);
-      if (saved) {
-        setLastSavedAt(saved.savedAt);
-        setHasSavedLog(true);
-      }
-    },
-    [galaxySector, defaultSystem]
-  );
+  const persistSave = useCallback((nextState: TradingState) => {
+    const sector = galaxySectorRef.current;
+    const fallbackSys = defaultSystemRef.current;
+    const sys = sector.find((s) => s.id === nextState.systemId) ?? fallbackSys;
+    const saved = saveGameToStorage(nextState, sys);
+    if (saved) {
+      setLastSavedAt(saved.savedAt);
+      setHasSavedLog(true);
+    }
+  }, []);
 
-  const syncEngineTrading = useCallback(
-    (next: TradingState) => {
-      const sys = galaxySector.find((s) => s.id === next.systemId) ?? defaultSystem;
-      const enrichedContracts = getActiveContracts(next).map((c) =>
-        c.type === 'haulage' && c.commodityId
-          ? {
-              ...c,
-              progress: Math.min(c.targetCount, next.cargo[c.commodityId] ?? 0),
-            }
-          : c
-      );
-      engineRef.current?.syncTradingMeta({
-        credits: next.credits,
-        cargoUsed: getCargoUsed(next.cargo),
-        cargoCapacity: next.cargoCapacity,
-        fuel: next.fuel,
-        maxFuel: next.maxFuel,
-        hull: next.hull,
-        shipId: next.shipId ?? DEFAULT_SHIP_ID,
-        pirateKills: next.pirateKills,
-        upgrades: next.upgrades ?? createDefaultUpgrades(),
-        system: sys,
-        activeContracts: enrichedContracts,
-        factionReputation: next.factionReputation,
-      });
-    },
-    [galaxySector, defaultSystem]
-  );
+  const syncEngineTrading = useCallback((next: TradingState) => {
+    const sector = galaxySectorRef.current;
+    const fallbackSys = defaultSystemRef.current;
+    const sys = sector.find((s) => s.id === next.systemId) ?? fallbackSys;
+    const enrichedContracts = getActiveContracts(next).map((c) =>
+      c.type === 'haulage' && c.commodityId
+        ? {
+            ...c,
+            progress: Math.min(c.targetCount, next.cargo[c.commodityId] ?? 0),
+          }
+        : c
+    );
+    engineRef.current?.syncTradingMeta({
+      credits: next.credits,
+      cargoUsed: getCargoUsed(next.cargo),
+      cargoCapacity: next.cargoCapacity,
+      fuel: next.fuel,
+      maxFuel: next.maxFuel,
+      hull: next.hull,
+      shipId: next.shipId ?? DEFAULT_SHIP_ID,
+      captainName: sanitizeCaptainName(next.captainName),
+      customShipName: sanitizeShipCustomName(next.customShipName),
+      pirateKills: next.pirateKills,
+      upgrades: next.upgrades ?? createDefaultUpgrades(),
+      system: sys,
+      activeContracts: enrichedContracts,
+      factionReputation: next.factionReputation,
+    });
+  }, []);
 
   const showSaleToast = useCallback((toast: Omit<SaleToast, 'id'>) => {
     if (toastTimerRef.current !== null) {
@@ -392,7 +431,8 @@ export default function App() {
         setStarMapOpen(false);
         setTradeFeedback(null);
         setTrading((prev) => {
-          const sys = galaxySector.find((s) => s.id === prev.systemId) ?? defaultSystem;
+          const activeSector = galaxySectorRef.current;
+          const sys = activeSector.find((s) => s.id === prev.systemId) ?? defaultSystemRef.current;
           const updatedMarket: TradingState = {
             ...prev,
             market: createStationMarket(sys, marketSeedRef.current),
@@ -400,7 +440,7 @@ export default function App() {
           const refreshedBoard = refreshBulletinBoardForDocking(
             updatedMarket,
             sys,
-            galaxySector,
+            activeSector,
             marketSeedRef.current
           );
           const nextState = recordVisitedMarket(refreshedBoard, sys);
@@ -434,7 +474,8 @@ export default function App() {
           let nextState = res.state;
           let contractCompleted = false;
           let standingPromoted = false;
-          const sys = galaxySector.find((s) => s.id === prev.systemId) ?? defaultSystem;
+          const activeSector = galaxySectorRef.current;
+          const sys = activeSector.find((s) => s.id === prev.systemId) ?? defaultSystemRef.current;
 
           if (sys.faction !== 'The Unaligned' && sys.securityLevel !== 'Anarchy') {
             const patrolRep = grantFactionReputation(nextState, sys.faction, 5);
@@ -450,7 +491,7 @@ export default function App() {
             );
             const issuerSys =
               (activeMission
-                ? galaxySector.find((s) => s.id === activeMission.issuerSystemId)
+                ? activeSector.find((s) => s.id === activeMission.issuerSystemId)
                 : null) ?? sys;
             const issuerFaction = activeMission?.issuerFaction ?? issuerSys.faction;
             const bonusRate = getFactionStanding(
@@ -518,7 +559,8 @@ export default function App() {
         setNexusOpen(false);
         setTradeFeedback(null);
         setTrading((prev) => {
-          const sys = galaxySector.find((s) => s.id === prev.systemId) ?? defaultSystem;
+          const sys =
+            galaxySectorRef.current.find((s) => s.id === prev.systemId) ?? defaultSystemRef.current;
           const res = applyEscapePodEjection(prev);
           const nextState: TradingState = {
             ...res.state,
@@ -599,7 +641,7 @@ export default function App() {
       engine.dispose();
       engineRef.current = null;
     };
-  }, [galaxySector, defaultSystem, initialSession.system, initialSettings, persistSave, syncEngineTrading]);
+  }, [initialSession.system, initialSettings, persistSave, syncEngineTrading]);
 
   // Apply active HUD theme CSS variables & radar tint, and persist pilot settings
   useEffect(() => {
@@ -674,16 +716,36 @@ export default function App() {
   // Global Title / NEXUS / Pause / StarMap keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (hud.phase === 'title' && (e.code === 'Enter' || e.code === 'Space')) {
-        e.preventDefault();
-        engineRef.current?.launch();
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      const isTextInputFocused =
+        targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
+
+      if (hud.phase === 'title') {
+        if (titleView === 'create' && e.code === 'Escape' && !e.repeat) {
+          e.preventDefault();
+          setTitleView('title');
+          return;
+        }
+        if (
+          titleView === 'title' &&
+          !isTextInputFocused &&
+          (e.code === 'Enter' || e.code === 'Space')
+        ) {
+          e.preventDefault();
+          if (hasSavedLog) {
+            engineRef.current?.launch();
+          } else {
+            setDraftSeed(sectorSeedRef.current);
+            setTitleView('create');
+          }
+          return;
+        }
         return;
       }
 
       if (e.code === 'Tab' && !e.repeat) {
         const pauseMenuOpen = hud.phase === 'paused' && !hud.isDocked;
         const canAccessNexus =
-          hud.phase !== 'title' &&
           hud.phase !== 'gameover' &&
           !escapePodSummary &&
           hud.hyperspaceCountdown === null &&
@@ -697,10 +759,6 @@ export default function App() {
           return;
         }
       }
-
-      const targetTag = (e.target as HTMLElement | null)?.tagName;
-      const isTextInputFocused =
-        targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
 
       if (e.code === 'Escape' && !e.repeat) {
         if (nexusOpen) {
@@ -741,7 +799,16 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hud.phase, hud.isDocked, hud.hyperspaceCountdown, starMapOpen, nexusOpen, escapePodSummary]);
+  }, [
+    hud.phase,
+    hud.isDocked,
+    hud.hyperspaceCountdown,
+    starMapOpen,
+    nexusOpen,
+    escapePodSummary,
+    titleView,
+    hasSavedLog,
+  ]);
 
   const handleLaunch = () => {
     engineRef.current?.launch();
@@ -751,18 +818,39 @@ export default function App() {
     engineRef.current?.setInvertPitch(!hud.invertPitch);
   };
 
-  const handleRestartSector = (autoPlay: boolean) => {
+  const handleRestartSector = (
+    autoPlay: boolean,
+    options?: {
+      seedOverride?: number;
+      captainName?: string;
+      customShipName?: string;
+      titleMode?: 'title' | 'create';
+      persistNewCareer?: boolean;
+    }
+  ) => {
     clearSavedGame();
-    const baseTrading = createInitialTradingState(defaultSystem);
+    const nextSeed = options?.seedOverride ?? rollRandomSectorSeed(sectorSeedRef.current);
+    const nextSector = generateGalaxySector(nextSeed);
+    const nextDefault = nextSector[0];
+    galaxySectorRef.current = nextSector;
+    defaultSystemRef.current = nextDefault;
+    sectorSeedRef.current = nextSeed;
+    setSectorSeed(nextSeed);
+    setDraftSeed(nextSeed);
+
+    const baseTrading = createInitialTradingState(nextDefault, {
+      captainName: options?.captainName,
+      customShipName: options?.customShipName,
+    });
     const freshTrading: TradingState = {
       ...baseTrading,
       availableContracts: generateBulletinBoard(
-        defaultSystem,
-        galaxySector,
+        nextDefault,
+        nextSector,
         1,
         baseTrading.cargoCapacity
       ),
-      contractsSystemId: defaultSystem.id,
+      contractsSystemId: nextDefault.id,
     };
     setTrading(freshTrading);
     setTradeFeedback(null);
@@ -770,13 +858,56 @@ export default function App() {
     setSaveFeedback(null);
     setLastSavedAt(null);
     setHasSavedLog(false);
+    setTitleView(options?.titleMode ?? 'title');
     setStarMapOpen(false);
     setNexusOpen(false);
     setSelectedMapSystemId(null);
     setRouteDestinationId(null);
     setEscapePodSummary(null);
-    engineRef.current?.restart(defaultSystem, autoPlay);
+    engineRef.current?.restart(nextDefault, autoPlay);
     syncEngineTrading(freshTrading);
+    if (options?.persistNewCareer) {
+      persistSave(freshTrading);
+    }
+  };
+
+  const handleChangeDraftSeed = (nextSeed: number) => {
+    setDraftSeed(nextSeed);
+    if (!hasSavedLog && nextSeed !== sectorSeedRef.current) {
+      const nextSector = generateGalaxySector(nextSeed);
+      const nextDefault = nextSector[0];
+      galaxySectorRef.current = nextSector;
+      defaultSystemRef.current = nextDefault;
+      sectorSeedRef.current = nextSeed;
+      setSectorSeed(nextSeed);
+      const baseTrading = createInitialTradingState(nextDefault, {
+        captainName: tradingRef.current.captainName,
+        customShipName: tradingRef.current.customShipName,
+      });
+      const freshTrading: TradingState = {
+        ...baseTrading,
+        availableContracts: generateBulletinBoard(
+          nextDefault,
+          nextSector,
+          1,
+          baseTrading.cargoCapacity
+        ),
+        contractsSystemId: nextDefault.id,
+      };
+      setTrading(freshTrading);
+      engineRef.current?.restart(nextDefault, false);
+      syncEngineTrading(freshTrading);
+    }
+  };
+
+  const handleLaunchNewCareer = (config: NewCareerConfig) => {
+    handleRestartSector(true, {
+      seedOverride: config.sectorSeed,
+      captainName: config.captainName,
+      customShipName: config.customShipName,
+      titleMode: 'title',
+      persistNewCareer: true,
+    });
   };
 
   const handleManualSave = () => {
@@ -793,7 +924,7 @@ export default function App() {
   };
 
   const handleResetSave = () => {
-    handleRestartSector(hud.phase !== 'title');
+    handleRestartSector(false, { titleMode: 'create' });
   };
 
   const handleBuy = (commodityId: string, qty: number) => {
@@ -1072,6 +1203,9 @@ export default function App() {
 
   const savedSummary = hasSavedLog
     ? {
+        captainName: sanitizeCaptainName(trading.captainName),
+        customShipName: sanitizeShipCustomName(trading.customShipName),
+        shipClassName: getShipClassSpec(trading.shipId).name,
         systemName: trading.systemName,
         credits: trading.credits,
         cargoUsed: getCargoUsed(trading.cargo),
@@ -1092,11 +1226,22 @@ export default function App() {
 
       {hud.phase === 'title' && (
         <TitleOverlay
+          mode={titleView}
           invertPitch={hud.invertPitch}
+          sectorSeed={sectorSeed}
+          starterSystem={defaultSystem}
           savedSummary={savedSummary}
+          draftSeed={draftSeed}
+          previewSystem={previewSystem}
+          onEnterCreate={() => {
+            setDraftSeed(sectorSeed);
+            setTitleView('create');
+          }}
+          onBackToTitle={() => setTitleView('title')}
+          onChangeDraftSeed={handleChangeDraftSeed}
           onToggleInvertPitch={handleToggleInvertPitch}
-          onResetSave={() => handleRestartSector(false)}
-          onLaunch={handleLaunch}
+          onContinue={handleLaunch}
+          onLaunchNewCareer={handleLaunchNewCareer}
         />
       )}
 
@@ -1139,6 +1284,7 @@ export default function App() {
       <GalaxyMapModal
         open={starMapOpen && (hud.phase === 'playing' || hud.isDocked) && !nexusOpen && !escapePodSummary}
         systems={galaxySector}
+        sectorSeed={sectorSeed}
         currentSystem={currentSystem}
         selectedSystem={selectedMapSystem}
         routePlan={activeRoutePlan}
@@ -1194,7 +1340,7 @@ export default function App() {
         onClaimContract={handleClaimContract}
         onAbandonContract={handleAbandonContract}
         onSaveGame={handleManualSave}
-        onResetGame={() => handleRestartSector(true)}
+        onResetGame={handleResetSave}
         onUndock={handleUndock}
         onOpenNexus={() => {
           engineRef.current?.audio.unlock();
@@ -1254,9 +1400,15 @@ export default function App() {
           onChangeVisualQuality={(q: VisualQuality) => engineRef.current?.setVisualQuality(q)}
           onResume={() => engineRef.current?.resume()}
           onSaveGame={handleManualSave}
-          onRestart={() => handleRestartSector(true)}
+          onRestart={() =>
+            handleRestartSector(true, {
+              captainName: tradingRef.current.captainName,
+              customShipName: tradingRef.current.customShipName,
+            })
+          }
           onResetSave={handleResetSave}
           onTitle={() => {
+            setTitleView('title');
             engineRef.current?.restart(currentSystem, false);
             syncEngineTrading(tradingRef.current);
           }}
@@ -1266,8 +1418,13 @@ export default function App() {
       {hud.phase === 'gameover' && (
         <GameOverModal
           hud={hud}
-          onTryAgain={() => handleRestartSector(true)}
-          onTitle={() => handleRestartSector(false)}
+          onTryAgain={() =>
+            handleRestartSector(true, {
+              captainName: tradingRef.current.captainName,
+              customShipName: tradingRef.current.customShipName,
+            })
+          }
+          onTitle={() => handleRestartSector(false, { titleMode: 'title' })}
         />
       )}
     </main>

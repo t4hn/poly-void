@@ -393,12 +393,7 @@ export function deriveStationArchetype(params: {
   securityLevel: SecurityLevel;
   techLevel: number;
 }): StationArchetype {
-  const { index, faction, economy, securityLevel, techLevel } = params;
-
-  // Keep starter Lave as an iconic Terran Coriolis Trade Hub
-  if (index === 0) {
-    return 'coriolis';
-  }
+  const { faction, economy, securityLevel, techLevel } = params;
 
   if (faction === 'The Unaligned') {
     return 'freeport';
@@ -468,13 +463,22 @@ interface RegionalAnchor {
   radiusBias: number;
 }
 
-const REGIONAL_ANCHORS: readonly RegionalAnchor[] = [
-  { faction: 'The Terran Directorate', x: 14.0, y: 11.2, radiusBias: 0.92 },
-  { faction: 'The Elysian Commonwealth', x: 6.4, y: 5.2, radiusBias: 0.96 },
-  { faction: 'The Auroran Assembly', x: 6.6, y: 16.6, radiusBias: 0.96 },
-  { faction: 'The Corellian Bloc', x: 21.6, y: 5.8, radiusBias: 0.96 },
-  { faction: 'The Reach Federation', x: 21.4, y: 16.6, radiusBias: 0.96 },
-  { faction: 'The Veil', x: 14.6, y: 3.1, radiusBias: 0.95 },
+const ANCHOR_SLOTS: ReadonlyArray<{ x: number; y: number; radiusBias: number }> = [
+  { x: 14.0, y: 11.2, radiusBias: 0.92 },
+  { x: 6.4, y: 5.2, radiusBias: 0.96 },
+  { x: 6.6, y: 16.6, radiusBias: 0.96 },
+  { x: 21.6, y: 5.8, radiusBias: 0.96 },
+  { x: 21.4, y: 16.6, radiusBias: 0.96 },
+  { x: 14.6, y: 3.1, radiusBias: 0.95 },
+];
+
+const MAJOR_FACTIONS: ReadonlyArray<Exclude<FactionName, 'The Unaligned'>> = [
+  'The Terran Directorate',
+  'The Elysian Commonwealth',
+  'The Auroran Assembly',
+  'The Corellian Bloc',
+  'The Reach Federation',
+  'The Veil',
 ];
 
 function deterministicHash(index: number, seed: number): number {
@@ -482,10 +486,34 @@ function deterministicHash(index: number, seed: number): number {
   return raw - Math.floor(raw);
 }
 
+function getSeededRegionalAnchors(seed: number): RegionalAnchor[] {
+  const factions = [...MAJOR_FACTIONS];
+  let a = (seed ^ 0x3c6ef372) >>> 0;
+  const rand = () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = factions.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = factions[i];
+    factions[i] = factions[j];
+    factions[j] = tmp;
+  }
+  return ANCHOR_SLOTS.map((slot, idx) => ({
+    faction: factions[idx],
+    x: slot.x,
+    y: slot.y,
+    radiusBias: slot.radiusBias,
+  }));
+}
+
 /**
  * Assigns each of the 64 systems to one of the 7 canonical factions using
- * regional cluster anchors + economy/security affinity + occasional border/independent pockets,
- * while preserving all system coordinates, names, economies, tech levels, and security levels.
+ * seed-rotated regional cluster anchors + economy/security affinity + occasional
+ * border/independent pockets.
  */
 export function assignRegionalFactionAndStation(
   sys: {
@@ -505,78 +533,75 @@ export function assignRegionalFactionAndStation(
   stationName: string;
 } {
   let faction: FactionName;
+  const roll = deterministicHash(sys.index, seed);
+  const distFromCenter = Math.hypot(sys.x - 14.0, sys.y - 11.0);
 
-  if (sys.index === 0) {
-    // Starter hub Lave anchors The Terran Directorate core
-    faction = 'The Terran Directorate';
+  // The Unaligned appear as independent systems: anarchy pockets, remote rim outposts,
+  // or isolated freeports—never one monolithic contiguous empire. Keep starter system (index 0)
+  // aligned with a major power for balanced starting trade/patrols.
+  const isRimFrontier = sys.x < 3.0 || sys.x > 25.0 || sys.y < 2.6 || sys.y > 19.4;
+  if (sys.index > 0 && sys.securityLevel === 'Anarchy' && roll < 0.24) {
+    faction = 'The Unaligned';
+  } else if (sys.index > 0 && isRimFrontier && distFromCenter > 11.0 && roll < 0.3) {
+    faction = 'The Unaligned';
+  } else if (sys.index > 7 && roll > 0.94) {
+    // Occasional isolated independent system inside or between regional blocs
+    faction = 'The Unaligned';
+  } else if (
+    sys.index > 0 &&
+    (sys.stellarClass === 'black_hole' || sys.stellarClass === 'pulsar') &&
+    sys.economy === 'High-Tech' &&
+    roll < 0.7
+  ) {
+    // Occasional isolated Veil research enclave around exotic phenomena
+    faction = 'The Veil';
   } else {
-    const roll = deterministicHash(sys.index, seed);
-    const distFromCenter = Math.hypot(sys.x - 14.0, sys.y - 11.0);
+    // Score each of the 6 major regional powers by geographic distance + cultural/economic affinity
+    const anchors = getSeededRegionalAnchors(seed);
+    let bestFaction: FactionName = anchors[0].faction;
+    let bestScore = Infinity;
 
-    // The Unaligned appear as independent systems: anarchy pockets, remote rim outposts,
-    // or isolated freeports—never one monolithic contiguous empire.
-    const isRimFrontier = sys.x < 3.0 || sys.x > 25.0 || sys.y < 2.6 || sys.y > 19.4;
-    if (sys.securityLevel === 'Anarchy' && roll < 0.24) {
-      faction = 'The Unaligned';
-    } else if (isRimFrontier && distFromCenter > 11.0 && roll < 0.3) {
-      faction = 'The Unaligned';
-    } else if (sys.index > 7 && roll > 0.94) {
-      // Occasional isolated independent system inside or between regional blocs
-      faction = 'The Unaligned';
-    } else if (
-      (sys.stellarClass === 'black_hole' || sys.stellarClass === 'pulsar') &&
-      sys.economy === 'High-Tech' &&
-      roll < 0.7
-    ) {
-      // Occasional isolated Veil research enclave around exotic phenomena
-      faction = 'The Veil';
-    } else {
-      // Score each of the 6 major regional powers by geographic distance + cultural/economic affinity
-      let bestFaction: FactionName = 'The Terran Directorate';
-      let bestScore = Infinity;
+    for (const anchor of anchors) {
+      const geoDist = Math.hypot(sys.x - anchor.x, sys.y - anchor.y) * anchor.radiusBias;
+      let affinityOffset = 0;
 
-      for (const anchor of REGIONAL_ANCHORS) {
-        const geoDist = Math.hypot(sys.x - anchor.x, sys.y - anchor.y) * anchor.radiusBias;
-        let affinityOffset = 0;
-
-        if (anchor.faction === 'The Terran Directorate') {
-          if (sys.securityLevel === 'High Security') affinityOffset -= 1.25;
-          if (sys.economy === 'Rich Industrial' || sys.economy === 'Rich Agricultural') {
-            affinityOffset -= 0.4;
-          }
-        } else if (anchor.faction === 'The Auroran Assembly') {
-          if (sys.economy === 'Mining') affinityOffset -= 2.2;
-          if (sys.economy === 'Rich Industrial' || sys.economy === 'Poor Industrial') {
-            affinityOffset -= 1.3;
-          }
-        } else if (anchor.faction === 'The Elysian Commonwealth') {
-          if (sys.economy === 'Rich Agricultural' || sys.economy === 'Poor Agricultural') {
-            affinityOffset -= 2.1;
-          }
-        } else if (anchor.faction === 'The Veil') {
-          if (sys.economy === 'High-Tech') affinityOffset -= 2.3;
-          if (sys.stellarClass !== 'standard') affinityOffset -= 1.5;
-          if (sys.economy === 'Poor Agricultural') affinityOffset += 1.8;
-        } else if (anchor.faction === 'The Corellian Bloc') {
-          if (sys.economy === 'Rich Industrial' || sys.economy === 'High-Tech') {
-            affinityOffset -= 1.1;
-          }
-        } else if (anchor.faction === 'The Reach Federation') {
-          if (sys.securityLevel === 'Medium Security') affinityOffset -= 0.95;
+      if (anchor.faction === 'The Terran Directorate') {
+        if (sys.securityLevel === 'High Security') affinityOffset -= 1.25;
+        if (sys.economy === 'Rich Industrial' || sys.economy === 'Rich Agricultural') {
+          affinityOffset -= 0.4;
         }
-
-        // Small border wobble for organic, non-geometric frontiers
-        const borderJitter = (deterministicHash(sys.index + anchor.x * 7, seed) - 0.5) * 1.05;
-        const score = geoDist + affinityOffset + borderJitter;
-
-        if (score < bestScore) {
-          bestScore = score;
-          bestFaction = anchor.faction;
+      } else if (anchor.faction === 'The Auroran Assembly') {
+        if (sys.economy === 'Mining') affinityOffset -= 2.2;
+        if (sys.economy === 'Rich Industrial' || sys.economy === 'Poor Industrial') {
+          affinityOffset -= 1.3;
         }
+      } else if (anchor.faction === 'The Elysian Commonwealth') {
+        if (sys.economy === 'Rich Agricultural' || sys.economy === 'Poor Agricultural') {
+          affinityOffset -= 2.1;
+        }
+      } else if (anchor.faction === 'The Veil') {
+        if (sys.economy === 'High-Tech') affinityOffset -= 2.3;
+        if (sys.stellarClass !== 'standard') affinityOffset -= 1.5;
+        if (sys.economy === 'Poor Agricultural') affinityOffset += 1.8;
+      } else if (anchor.faction === 'The Corellian Bloc') {
+        if (sys.economy === 'Rich Industrial' || sys.economy === 'High-Tech') {
+          affinityOffset -= 1.1;
+        }
+      } else if (anchor.faction === 'The Reach Federation') {
+        if (sys.securityLevel === 'Medium Security') affinityOffset -= 0.95;
       }
 
-      faction = bestFaction;
+      // Small border wobble for organic, non-geometric frontiers
+      const borderJitter = (deterministicHash(sys.index + anchor.x * 7, seed) - 0.5) * 1.05;
+      const score = geoDist + affinityOffset + borderJitter;
+
+      if (score < bestScore) {
+        bestScore = score;
+        bestFaction = anchor.faction;
+      }
     }
+
+    faction = bestFaction;
   }
 
   const stationArchetype = deriveStationArchetype({

@@ -1,10 +1,12 @@
 import { sanitizeFactionReputation } from './factions';
+import { DEFAULT_SECTOR_SEED } from './galaxy';
 import {
   CARGO_UPGRADE_MAX_TIER,
   createDefaultUpgrades,
   createStationMarket,
 } from './trading';
 import { DEFAULT_SHIP_ID, computeShipCapacities, isShipClassId } from './ships';
+import { sanitizeCaptainName, sanitizeShipCustomName } from './identity';
 import { isHudThemeId } from './themes';
 import { isVisualQuality } from './spaceDepth';
 import type {
@@ -53,6 +55,7 @@ export const DEFAULT_PILOT_SETTINGS: PilotSettings = {
 export interface SaveGameData {
   version: number;
   savedAt: number;
+  sectorSeed?: number;
   credits: number;
   cargoCapacity: number;
   cargo: CargoManifest;
@@ -63,6 +66,8 @@ export interface SaveGameData {
   maxHull: number;
   pirateKills?: number;
   shipId?: ShipClassId;
+  captainName?: string;
+  customShipName?: string;
   upgrades: ShipUpgrades;
   systemId: string;
   systemCoords: { x: number; y: number };
@@ -137,6 +142,7 @@ export type RestoreSaveResult =
       trading: TradingState;
       system: StarSystem;
       savedAt: number;
+      sectorSeed: number;
       migratedFromVersion?: number;
     }
   | {
@@ -155,6 +161,7 @@ export type LoadSaveResult =
       trading: TradingState;
       system: StarSystem;
       savedAt: number;
+      sectorSeed: number;
       migratedFromVersion?: number;
     }
   | { status: 'empty' }
@@ -190,6 +197,7 @@ export function serializeSaveState(
   return {
     version: CURRENT_SAVE_VERSION,
     savedAt: now,
+    sectorSeed: system.sectorSeed ?? DEFAULT_SECTOR_SEED,
     credits: Math.round(trading.credits * 10) / 10,
     cargoCapacity: trading.cargoCapacity,
     cargo: { ...trading.cargo },
@@ -200,6 +208,8 @@ export function serializeSaveState(
     maxHull: trading.maxHull,
     pirateKills: Math.max(0, Math.floor(trading.pirateKills)),
     shipId: trading.shipId ?? DEFAULT_SHIP_ID,
+    captainName: sanitizeCaptainName(trading.captainName),
+    customShipName: sanitizeShipCustomName(trading.customShipName),
     upgrades: { ...trading.upgrades },
     systemId: system.id,
     systemCoords: { x: system.x, y: system.y },
@@ -424,9 +434,18 @@ export function restoreSaveWithStatus(
     }
   }
 
+  const sectorSeed =
+    typeof data.sectorSeed === 'number' &&
+    Number.isFinite(data.sectorSeed) &&
+    Number.isInteger(data.sectorSeed) &&
+    data.sectorSeed > 0
+      ? data.sectorSeed
+      : (sector[0]?.sectorSeed ?? DEFAULT_SECTOR_SEED);
+
   return {
     status: 'ok',
     savedAt: typeof data.savedAt === 'number' ? data.savedAt : Date.now(),
+    sectorSeed,
     system,
     ...(rawVersion < targetVersion ? { migratedFromVersion: rawVersion } : {}),
     trading: {
@@ -440,6 +459,8 @@ export function restoreSaveWithStatus(
       maxHull,
       pirateKills,
       shipId,
+      captainName: sanitizeCaptainName(data.captainName),
+      customShipName: sanitizeShipCustomName(data.customShipName),
       upgrades,
       systemId: system.id,
       systemName: system.name,
@@ -461,13 +482,14 @@ export function restoreTradingStateFromSave(
   raw: unknown,
   sector: StarSystem[],
   options?: SaveMigrationOptions
-): { trading: TradingState; system: StarSystem; savedAt: number } | null {
+): { trading: TradingState; system: StarSystem; savedAt: number; sectorSeed: number } | null {
   const result = restoreSaveWithStatus(raw, sector, options);
   if (result.status === 'ok') {
     return {
       trading: result.trading,
       system: result.system,
       savedAt: result.savedAt,
+      sectorSeed: result.sectorSeed,
     };
   }
   return null;
@@ -529,17 +551,52 @@ export function loadGameResultFromStorage(
   };
 }
 
+export function readSavedSectorSeed(
+  storage: StorageLike | null = getDefaultStorage()
+): number | null {
+  if (!storage) return null;
+  migrateLegacyStorageKey(storage, LEGACY_SAVE_STORAGE_KEY, SAVE_STORAGE_KEY);
+
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(SAVE_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  if (!raw) return null;
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<SaveGameData> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    if (
+      typeof parsed.sectorSeed === 'number' &&
+      Number.isFinite(parsed.sectorSeed) &&
+      Number.isInteger(parsed.sectorSeed) &&
+      parsed.sectorSeed > 0
+    ) {
+      return parsed.sectorSeed;
+    }
+    // Legacy save created prior to per-save sectorSeed support
+    return DEFAULT_SECTOR_SEED;
+  } catch {
+    return null;
+  }
+}
+
 export function loadGameFromStorage(
   sector: StarSystem[],
   storage: StorageLike | null = getDefaultStorage(),
   options?: SaveMigrationOptions
-): { trading: TradingState; system: StarSystem; savedAt: number } | null {
+): { trading: TradingState; system: StarSystem; savedAt: number; sectorSeed: number } | null {
   const result = loadGameResultFromStorage(sector, storage, options);
   if (result.status === 'ok') {
     return {
       trading: result.trading,
       system: result.system,
       savedAt: result.savedAt,
+      sectorSeed: result.sectorSeed,
     };
   }
   return null;

@@ -6,6 +6,7 @@ import type { EconomyType, StarSystem } from './types';
 
 export const MAX_JUMP_RANGE_LY = 7.0;
 export const SECTOR_SYSTEM_COUNT = 64;
+export const DEFAULT_SECTOR_SEED = 1984;
 
 const SYSTEM_NAMES = [
   'Lave', 'Leesti', 'Zaonce', 'Diso', 'Riedquat', 'Tionisla', 'Orerve', 'Uszaa',
@@ -45,6 +46,37 @@ function mulberry32(seed: number): () => number {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+export function rollRandomSectorSeed(excludeSeed?: number): number {
+  const min = 100000;
+  const max = 999999;
+  const span = max - min + 1;
+
+  for (let attempt = 0; attempt < 16; attempt++) {
+    let unit = Math.random();
+    if (typeof globalThis !== 'undefined' && globalThis.crypto?.getRandomValues) {
+      const buf = new Uint32Array(1);
+      globalThis.crypto.getRandomValues(buf);
+      unit = buf[0] / 4294967296;
+    }
+    const candidate = min + Math.floor(unit * span);
+    if (candidate !== DEFAULT_SECTOR_SEED && candidate !== excludeSeed) {
+      return candidate;
+    }
+  }
+  return excludeSeed === 482910 ? 739104 : 482910;
+}
+
+function shuffleWithRand<T>(items: readonly T[], rand: () => number): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
 }
 
 export function distanceLY(a: Pick<StarSystem, 'x' | 'y'>, b: Pick<StarSystem, 'x' | 'y'>): number {
@@ -320,59 +352,86 @@ export function planMultiHopRoute(
   };
 }
 
-export function generateGalaxySector(seed = 1984): StarSystem[] {
+export function generateGalaxySector(seed = DEFAULT_SECTOR_SEED): StarSystem[] {
   const rand = mulberry32(seed);
+  const nameRand = mulberry32(seed ^ 0x2c1b3c6d);
+  const shuffledNames = shuffleWithRand(SYSTEM_NAMES, nameRand);
   const systems: StarSystem[] = [];
+
+  const starterEconomy: EconomyType = ECONOMIES[Math.floor(rand() * ECONOMIES.length)];
+  const neighborEconomies = shuffleWithRand(
+    ECONOMIES.filter((econ) => econ !== starterEconomy),
+    rand
+  );
+
+  let centerX = 14.0;
+  let centerY = 11.0;
 
   for (let i = 0; i < SECTOR_SYSTEM_COUNT; i++) {
     let x = 0;
     let y = 0;
 
     if (i === 0) {
-      // Lave sits near the center of the chart so many jump routes fan out in every direction
-      x = 14.0;
-      y = 11.0;
+      // Starter system sits near the center of the chart so jump routes fan out in every direction
+      centerX = 14.0 + (rand() - 0.5) * 2.4;
+      centerY = 11.0 + (rand() - 0.5) * 2.0;
+      x = centerX;
+      y = centerY;
     } else if (i <= 7) {
-      // Guarantee a rich ring of reachable neighbors within 2.5 - 6.4 LY of Lave
+      // Guarantee a rich ring of reachable neighbors within 2.6 - 6.3 LY of the starter system
       const ang = ((i - 1) / 7) * Math.PI * 2 + (rand() - 0.5) * 0.35;
       const dist = 2.6 + rand() * 3.7;
-      x = 14.0 + Math.cos(ang) * dist;
-      y = 11.0 + Math.sin(ang) * dist;
+      x = centerX + Math.cos(ang) * dist;
+      y = centerY + Math.sin(ang) * dist;
     } else {
-      // Spread remaining systems across a 28 x 22 LY sector with minimum spacing
+      // Spread remaining systems across a 28 x 22 LY sector with minimum spacing and jump-graph connectivity
       let placed = false;
-      for (let attempt = 0; attempt < 25 && !placed; attempt++) {
+      for (let attempt = 0; attempt < 40 && !placed; attempt++) {
         const cx = 1.4 + rand() * 25.2;
         const cy = 1.4 + rand() * 19.2;
         const tooClose = systems.some((s) => Math.hypot(s.x - cx, s.y - cy) < 1.65);
-        if (!tooClose || attempt === 24) {
+        const hasJumpNeighbor = systems.some(
+          (s) => Math.hypot(s.x - cx, s.y - cy) <= MAX_JUMP_RANGE_LY - 0.3
+        );
+        if (!tooClose && hasJumpNeighbor) {
           x = cx;
           y = cy;
           placed = true;
         }
       }
+      if (!placed) {
+        const anchor = systems[Math.floor(rand() * systems.length)];
+        const ang = rand() * Math.PI * 2;
+        const dist = 2.4 + rand() * (MAX_JUMP_RANGE_LY - 3.0);
+        x = Math.max(1.4, Math.min(26.6, anchor.x + Math.cos(ang) * dist));
+        y = Math.max(1.4, Math.min(20.6, anchor.y + Math.sin(ang) * dist));
+      }
     }
 
     const economy: EconomyType =
       i === 0
-        ? 'Rich Agricultural'
-        : i === 1
-          ? 'Rich Industrial'
-          : i === 2
-            ? 'High-Tech'
-            : i === 3
-              ? 'Mining'
-              : ECONOMIES[Math.floor(rand() * ECONOMIES.length)];
+        ? starterEconomy
+        : i <= 3
+          ? neighborEconomies[i - 1]
+          : ECONOMIES[Math.floor(rand() * ECONOMIES.length)];
 
     let techLevel = 2 + Math.floor(rand() * 9);
     if (economy === 'High-Tech') techLevel = 9 + Math.floor(rand() * 4);
     else if (economy === 'Rich Industrial') techLevel = 7 + Math.floor(rand() * 4);
     else if (economy === 'Poor Agricultural') techLevel = 1 + Math.floor(rand() * 4);
 
+    if (i === 0) {
+      // Keep starter system out of Anarchy so fresh launches never spawn directly into outlaw swarms
+      if (economy === 'Mining') techLevel = Math.max(8, techLevel);
+      else if (economy === 'Poor Industrial') techLevel = Math.max(6, techLevel);
+      else if (economy === 'Poor Agricultural') techLevel = Math.max(4, techLevel);
+      else techLevel = Math.max(5, techLevel);
+    }
+
     const phenomena = assignSystemPhenomena(i, economy, seed);
 
-    // Preserve the exact main galaxy PRNG call count so system coordinates, economies, and factions never shift
-    const _legacySunRoll = i === 0 ? 0 : Math.floor(rand() * SUN_PALETTES.length);
+    // Keep palette RNG advance deterministic
+    const _legacySunRoll = Math.floor(rand() * SUN_PALETTES.length);
     void _legacySunRoll;
 
     const starProfile = deriveStarProfile(i, phenomena.stellarClass, seed);
@@ -381,7 +440,7 @@ export function generateGalaxySector(seed = 1984): StarSystem[] {
     const securityLevel = deriveSystemSecurityLevel(economy, clampedTech);
     const roundedX = Math.round(x * 10) / 10;
     const roundedY = Math.round(y * 10) / 10;
-    const sysName = SYSTEM_NAMES[i] ?? `Sector-${i}`;
+    const sysName = shuffledNames[i] ?? `Sector-${i}`;
     const regional = assignRegionalFactionAndStation(
       {
         index: i,
@@ -419,6 +478,7 @@ export function generateGalaxySector(seed = 1984): StarSystem[] {
       anomalyType: phenomena.anomalyType,
       anomalyName: phenomena.anomalyName,
       anomalyPaletteHex: phenomena.anomalyPaletteHex,
+      sectorSeed: seed,
     });
   }
 

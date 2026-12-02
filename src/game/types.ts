@@ -152,6 +152,7 @@ export interface StarSystem {
   anomalyType: SpaceAnomalyType | null;
   anomalyName?: string;
   anomalyPaletteHex?: number;
+  sectorSeed?: number;
 }
 
 export interface Vec3Like {
@@ -276,6 +277,8 @@ export interface HudSnapshot {
   sunDistanceMeters: number;
   shipId: ShipClassId;
   shipName: string;
+  captainName: string;
+  customShipName: string;
   upgrades: ShipUpgrades;
   asteroidsCleared: number;
   pirateKills: number;
@@ -361,6 +364,8 @@ export interface TradingState {
   maxHull: number;
   pirateKills: number;
   shipId?: ShipClassId;
+  captainName?: string;
+  customShipName?: string;
   upgrades: ShipUpgrades;
   systemId: string;
   systemName: string;

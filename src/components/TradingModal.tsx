@@ -14,6 +14,11 @@ import {
   getStationArchetypeLabel,
 } from '../game/factions';
 import {
+  formatCommanderCallsign,
+  sanitizeCaptainName,
+  sanitizeShipCustomName,
+} from '../game/identity';
+import {
   SHIP_CLASSES,
   computeShipCapacities,
   formatEconomyShortList,
@@ -162,6 +167,8 @@ export const TradingModal: React.FC<TradingModalProps> = ({
   const [confirmReset, setConfirmReset] = useState(false);
 
   const currentShip = getShipClassSpec(trading.shipId);
+  const captainName = sanitizeCaptainName(trading.captainName);
+  const customShipName = sanitizeShipCustomName(trading.customShipName);
   const cargoUsed = getCargoUsed(trading.cargo);
   const cargoFree = trading.cargoCapacity - cargoUsed;
   const factionSpec = getFactionSpec(currentSystem.faction);
@@ -272,6 +279,14 @@ export const TradingModal: React.FC<TradingModalProps> = ({
           <div>
             <div className="font-mono-tech text-[11px] tracking-[0.18em] uppercase text-[var(--hud-accent)]">
               Docked · {trading.systemName} Orbital · {stationArchetypeLabel}
+            </div>
+            <div
+              data-testid="concourse-identity"
+              className="font-mono-tech text-[11px] tracking-[0.12em] uppercase text-slate-300 mt-0.5"
+            >
+              {formatCommanderCallsign(captainName)} ·{' '}
+              <span className="text-[var(--hud-accent-soft)] font-semibold">{customShipName}</span>{' '}
+              <span className="text-slate-400">({currentShip.name})</span>
             </div>
             <div className="flex flex-wrap items-center gap-3 mt-1">
               <h2 className="text-xl md:text-2xl font-bold tracking-wide text-slate-50">
@@ -1189,6 +1204,21 @@ export const TradingModal: React.FC<TradingModalProps> = ({
                   Ship Specifications &amp; Modules
                 </div>
                 <div className="space-y-2 font-mono-tech text-xs tabular-nums">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Commander</span>
+                    <span data-testid="status-captain-name" className="text-slate-100 font-semibold">
+                      {formatCommanderCallsign(captainName)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Ship Name</span>
+                    <span
+                      data-testid="status-ship-custom-name"
+                      className="text-[var(--hud-accent-soft)] font-semibold"
+                    >
+                      {customShipName}
+                    </span>
+                  </div>
                   <div className="flex justify-between">
                     <span className="text-slate-400">Vessel Class</span>
                     <span data-testid="status-ship-class" className="text-slate-100 font-semibold">

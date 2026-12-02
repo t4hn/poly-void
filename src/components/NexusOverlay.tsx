@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { getFactionSpec } from '../game/factions';
+import { formatCommanderCallsign } from '../game/identity';
 import {
   NEXUS_SECTIONS,
   selectNexusCargoManifest,
@@ -245,7 +246,9 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                 </span>
               </div>
               <div className="font-mono-tech text-[11px] text-slate-300 mt-0.5 truncate">
-                {overview.vesselInfo.shipName} · {overview.systemInfo.systemName} ·{' '}
+                {overview.vesselInfo.customShipName} ({overview.vesselInfo.shipClassName}) ·{' '}
+                {formatCommanderCallsign(overview.vesselInfo.captainName)} ·{' '}
+                {overview.systemInfo.systemName} ·{' '}
                 <span
                   className={
                     hud.isDocked || hud.autoDockActive || hud.cruiseActive
@@ -429,10 +432,18 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                     <div className="font-mono-tech text-[11px] tracking-[0.18em] uppercase text-[var(--hud-accent-soft)] pb-2 mb-2 border-b border-slate-800">
                       Vessel Information
                     </div>
-                    <TelemetryRow label="Ship Name" value={overview.vesselInfo.shipName} />
+                    <TelemetryRow
+                      label="Ship Name"
+                      value={overview.vesselInfo.customShipName}
+                      valueClass="text-[var(--hud-accent-soft)]"
+                    />
                     <TelemetryRow
                       label="Ship Class / Role"
                       value={`${overview.vesselInfo.shipClassName} · ${overview.vesselInfo.shipRole}`}
+                    />
+                    <TelemetryRow
+                      label="Commander"
+                      value={formatCommanderCallsign(overview.vesselInfo.captainName)}
                     />
                     <TelemetryRow
                       label="Current Location"
@@ -570,8 +581,16 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
 
                   {/* PILOT INFORMATION */}
                   <section className="rounded bg-[#0b1018] border border-slate-800 p-4">
-                    <div className="font-mono-tech text-[11px] tracking-[0.18em] uppercase text-[var(--hud-accent-soft)] pb-2 mb-2 border-b border-slate-800">
-                      Pilot Information
+                    <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800">
+                      <span className="font-mono-tech text-[11px] tracking-[0.18em] uppercase text-[var(--hud-accent-soft)]">
+                        Pilot Information
+                      </span>
+                      <span
+                        data-testid="nexus-pilot-captain"
+                        className="font-mono-tech text-xs font-semibold text-slate-100"
+                      >
+                        {formatCommanderCallsign(overview.pilotInfo.captainName)}
+                      </span>
                     </div>
 
                     <div className="grid grid-cols-3 gap-2 mb-3">
@@ -663,13 +682,13 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                     </div>
                     <div className="min-w-0">
                       <div className="font-mono-tech text-[10px] uppercase tracking-[0.18em] text-[var(--hud-accent-soft)]">
-                        Active Hull Registry · {shipDetails.identification.shipId}
+                        Active Hull Registry · {formatCommanderCallsign(shipDetails.identification.captainName)}
                       </div>
                       <h3 className="text-lg font-bold text-slate-50">
-                        {shipDetails.identification.shipName}
+                        {shipDetails.identification.customShipName}
                       </h3>
                       <div className="font-mono-tech text-xs text-cyan-300">
-                        {shipDetails.identification.role}
+                        {shipDetails.identification.shipName} · {shipDetails.identification.role}
                       </div>
                       <p className="text-xs text-slate-400 mt-1 max-w-2xl">
                         {shipDetails.identification.description}

@@ -49,7 +49,9 @@ import {
   isArrivalPositionSafe,
 } from './systemLayout';
 import {
+  DEFAULT_SECTOR_SEED,
   generateGalaxySector,
+  rollRandomSectorSeed,
   canJumpToSystem,
   distanceLY,
   hasReachableNeighbor,
@@ -66,6 +68,18 @@ import {
   deriveStarProfile,
   formatStarTypeLabel,
 } from './starCatalog';
+import {
+  DEFAULT_CAPTAIN_NAME,
+  DEFAULT_SHIP_CUSTOM_NAME,
+  MAX_IDENTITY_NAME_LENGTH,
+  formatCommanderCallsign,
+  parseSectorSeedInput,
+  rollRandomCaptainName,
+  rollRandomCareerIdentity,
+  rollRandomShipName,
+  sanitizeCaptainName,
+  sanitizeShipCustomName,
+} from './identity';
 import {
   createInitialTradingState,
   createStationMarket,
@@ -103,6 +117,7 @@ import {
   saveGameToStorage,
   loadGameFromStorage,
   loadGameResultFromStorage,
+  readSavedSectorSeed,
   restoreSaveWithStatus,
   clearSavedGame,
   saveSettingsToStorage,
@@ -301,13 +316,14 @@ test('galaxy generator produces 64 deterministic star systems with reachable nei
   const sectorA = generateGalaxySector(1984);
   const sectorB = generateGalaxySector(1984);
   assert.equal(sectorA.length, SECTOR_SYSTEM_COUNT);
-  assert.equal(sectorA[0].name, 'Lave');
+  assert.ok(sectorA[0].name.length > 0);
+  assert.deepEqual(sectorA[0], sectorB[0]);
   assert.deepEqual(sectorA[5], sectorB[5]);
 
   const reachable = sectorA.filter(
     (s) => canJumpToSystem(sectorA[0], s, MAX_JUMP_RANGE_LY).ok
   );
-  assert.ok(reachable.length >= 4, 'Expected at least 4 reachable systems from Lave');
+  assert.ok(reachable.length >= 4, 'Expected at least 4 reachable systems from starter hub');
 
   const firstJump = reachable[0];
   const lowFuel = canJumpToSystem(sectorA[0], firstJump, 0.5);
@@ -1014,9 +1030,9 @@ test('evaluateShipDamageAlerts triggers Shields offline and Hull integrity criti
 });
 
 test('getSystemTradeHints surfaces best exports, high demand, and cargo profit/loss vs avgCostBasis', () => {
-  const sector = generateGalaxySector(1984);
-  const lave = sector[0]; // Rich Agricultural
-  const leesti = sector[1]; // Rich Industrial
+  const sector = generateGalaxySector(482910);
+  const lave = sector.find((s) => s.economy === 'Rich Agricultural')!;
+  const leesti = sector.find((s) => s.economy === 'Rich Industrial')!;
 
   const laveHints = getSystemTradeHints(lave);
   assert.deepEqual(
@@ -1151,8 +1167,8 @@ test('Station Bulletin Board generates haulage, bounty, and mining contracts wit
   assert.equal(getActiveContracts(abandoned.state).length, 0);
 });
 
-test('exotic stellar classes and anomalies match configured sector counts with Lave standard and all 5 oddity types', () => {
-  const sector = generateGalaxySector(1984);
+test('exotic stellar classes and anomalies match configured sector counts with starter system safe and all 5 oddity types', () => {
+  const sector = generateGalaxySector(482910);
   assert.equal(sector[0].stellarClass, 'standard');
   assert.equal(sector[0].anomalyType, null);
 
@@ -1168,14 +1184,18 @@ test('exotic stellar classes and anomalies match configured sector counts with L
   assert.equal(nebulae.length, 18);
   assert.equal(derelicts.length, 10);
 
-  // Reachable neighbors near Lave include Black Hole + Derelict (sys-4) and Pulsar + Comet (sys-6)
-  assert.equal(sector[4].stellarClass, 'black_hole');
-  assert.equal(sector[4].anomalyType, 'derelict');
-  assert.equal(sector[6].stellarClass, 'pulsar');
-  assert.equal(sector[6].anomalyType, 'comet');
+  // Exotic locations shift between different sector seeds
+  const otherSector = generateGalaxySector(739104);
+  const bhIndicesA = blackHoles.map((s) => s.index).sort((a, b) => a - b);
+  const bhIndicesB = otherSector
+    .filter((s) => s.stellarClass === 'black_hole')
+    .map((s) => s.index)
+    .sort((a, b) => a - b);
+  assert.notDeepEqual(bhIndicesA, bhIndicesB);
 
-  const checkDirect = assignSystemPhenomena(0, 'Rich Agricultural', 1984);
+  const checkDirect = assignSystemPhenomena(0, 'Rich Agricultural', 482910);
   assert.equal(checkDirect.stellarClass, 'standard');
+  assert.equal(checkDirect.anomalyType, null);
 });
 
 test('black hole gravity pull only activates inside pull radius in black_hole systems and flags event horizon', () => {
@@ -1276,25 +1296,24 @@ test('comet laser fracturing spawns high-value cryo-ore canisters at thresholds 
 });
 
 test('phenomena remain uncharted until visited and discoveredSystemIds persist across save/load', () => {
-  const sector = generateGalaxySector(1984);
-  const riedquat = sector[4]; // Black Hole + Derelict
+  const sector = generateGalaxySector(482910);
+  const bhSys = sector.find((s) => s.stellarClass === 'black_hole')!;
   const initial = createInitialTradingState(sector[0]);
 
-  const hidden = getVisibleSystemPhenomena(riedquat, initial.discoveredSystemIds);
+  const hidden = getVisibleSystemPhenomena(bhSys, initial.discoveredSystemIds);
   assert.equal(hidden.isDiscovered, false);
   assert.equal(hidden.stellarLabel, 'Uncharted');
   assert.equal(hidden.hasExoticFeature, false);
 
-  const visited = markSystemDiscovered(initial.discoveredSystemIds, riedquat.id);
+  const visited = markSystemDiscovered(initial.discoveredSystemIds, bhSys.id);
   assert.equal(visited.isNewlyDiscovered, true);
-  const revealed = getVisibleSystemPhenomena(riedquat, visited.nextIds);
+  const revealed = getVisibleSystemPhenomena(bhSys, visited.nextIds);
   assert.equal(revealed.isDiscovered, true);
   assert.equal(revealed.hasExoticFeature, true);
   assert.equal(revealed.stellarLabel, 'Black Hole Singularity');
-  assert.ok(revealed.anomalyLabel && revealed.anomalyLabel.length > 0);
 
   // Deduplication check
-  const visitedAgain = markSystemDiscovered(visited.nextIds, riedquat.id);
+  const visitedAgain = markSystemDiscovered(visited.nextIds, bhSys.id);
   assert.equal(visitedAgain.isNewlyDiscovered, false);
   assert.equal(visitedAgain.nextIds.length, visited.nextIds.length);
 
@@ -1310,10 +1329,10 @@ test('phenomena remain uncharted until visited and discoveredSystemIds persist a
     },
   };
   const updatedState = { ...initial, discoveredSystemIds: visited.nextIds };
-  saveGameToStorage(updatedState, riedquat, mockStorage);
+  saveGameToStorage(updatedState, bhSys, mockStorage);
   const loaded = loadGameFromStorage(sector, mockStorage)!;
   assert.ok(loaded.trading.discoveredSystemIds?.includes('sys-0'));
-  assert.ok(loaded.trading.discoveredSystemIds?.includes(riedquat.id));
+  assert.ok(loaded.trading.discoveredSystemIds?.includes(bhSys.id));
 });
 
 test('ambient meteor streak pool is reduced by 50% to 3 slots', () => {
@@ -1321,27 +1340,29 @@ test('ambient meteor streak pool is reduced by 50% to 3 slots', () => {
 });
 
 test('randomized hyperspace arrivals scatter across entire star system, vary facing direction, and stay clear of all hazards', () => {
-  const sector = generateGalaxySector(1984);
-  const laveLayout = generateSystemLayout(sector[0]);
-  const blackHoleLayout = generateSystemLayout(sector[4]); // Black Hole + Derelict
-  const pulsarCometLayout = generateSystemLayout(sector[6]); // Pulsar + Comet
-
-  // Confirm Lave's deterministic starting pose stays unchanged
-  const laveToPlanet = Math.hypot(
-    laveLayout.arrivalPosition.x - laveLayout.planets[0].position.x,
-    laveLayout.arrivalPosition.y - laveLayout.planets[0].position.y,
-    laveLayout.arrivalPosition.z - laveLayout.planets[0].position.z
+  const sector = generateGalaxySector(482910);
+  const starterLayout = generateSystemLayout(sector[0]);
+  const blackHoleLayout = generateSystemLayout(
+    sector.find((s) => s.stellarClass === 'black_hole')!
   );
-  assert.ok(Math.abs(laveToPlanet - 25000) < 10);
-  assert.deepEqual(laveLayout.arrivalLookTarget, laveLayout.stationPosition);
+  const pulsarLayout = generateSystemLayout(sector.find((s) => s.stellarClass === 'pulsar')!);
+
+  // Confirm starter system's deterministic initial arrival distance stays ~25km from primary planet
+  const starterToPlanet = Math.hypot(
+    starterLayout.arrivalPosition.x - starterLayout.planets[0].position.x,
+    starterLayout.arrivalPosition.y - starterLayout.planets[0].position.y,
+    starterLayout.arrivalPosition.z - starterLayout.planets[0].position.z
+  );
+  assert.ok(Math.abs(starterToPlanet - 25000) < 10);
+  assert.deepEqual(starterLayout.arrivalLookTarget, starterLayout.stationPosition);
 
   // Confirm Black Hole pull interior and inside-planet positions are rejected
   assert.equal(isArrivalPositionSafe(blackHoleLayout, { x: 4000, y: 0, z: 0 }), false);
   assert.equal(isArrivalPositionSafe(blackHoleLayout, blackHoleLayout.stationPosition), false);
-  assert.equal(isArrivalPositionSafe(pulsarCometLayout, pulsarCometLayout.planets[0].position), false);
+  assert.equal(isArrivalPositionSafe(pulsarLayout, pulsarLayout.planets[0].position), false);
 
-  // Sample randomized hyperspace arrivals across standard, black hole, and pulsar+comet layouts
-  const layouts = [laveLayout, blackHoleLayout, pulsarCometLayout];
+  // Sample randomized hyperspace arrivals across standard, black hole, and pulsar layouts
+  const layouts = [starterLayout, blackHoleLayout, pulsarLayout];
   for (const layout of layouts) {
     const radialSamples: number[] = [];
     const yawSamples: number[] = [];
@@ -1406,43 +1427,42 @@ test('A* multi-hop route planner plots minimal-jump paths beyond 7.0 LY and flag
   const selfPlan = planMultiHopRoute(lave, lave, sector, 7.0, MAX_JUMP_RANGE_LY);
   assert.equal(selfPlan.reachable, false);
 
-  // Route passing through discovered Black Hole (sys-4 Riedquat) on low fuel flags Black Hole & No Scoop
-  const riedquat = sector[4];
-  assert.equal(riedquat.stellarClass, 'black_hole');
-  const nextHopFromBh = sector.find(
-    (s) =>
-      s.id !== riedquat.id &&
-      s.id !== lave.id &&
-      distanceLY(riedquat, s) <= MAX_JUMP_RANGE_LY &&
-      distanceLY(lave, s) > MAX_JUMP_RANGE_LY
+  // Route passing through discovered Black Hole on low fuel flags Black Hole & No Scoop
+  const baseBh = sector.find((s) => s.stellarClass === 'black_hole')!;
+  const blackHoleSys = {
+    ...baseBh,
+    x: Math.round((lave.x + 4.5) * 10) / 10,
+    y: lave.y,
+  };
+  const nextHopFromBh = {
+    ...(sector.find((s) => s.id !== baseBh.id && s.id !== lave.id) ?? sector[1]),
+    x: Math.round((lave.x + 9.0) * 10) / 10,
+    y: lave.y,
+  };
+  const chain = [lave, blackHoleSys, nextHopFromBh];
+  const bhRoute = planMultiHopRoute(
+    lave,
+    nextHopFromBh,
+    chain,
+    5.0,
+    MAX_JUMP_RANGE_LY,
+    ['sys-0', blackHoleSys.id],
+    true
   );
-  if (nextHopFromBh) {
-    // Mini 3-node chain forcing path Lave -> Riedquat (Black Hole) -> nextHopFromBh
-    const chain = [lave, riedquat, nextHopFromBh];
-    const bhRoute = planMultiHopRoute(
-      lave,
-      nextHopFromBh,
-      chain,
-      5.0,
-      MAX_JUMP_RANGE_LY,
-      ['sys-0', riedquat.id],
-      true
-    );
-    assert.equal(bhRoute.reachable, true);
-    assert.equal(bhRoute.totalJumps, 2);
-    assert.equal(bhRoute.hasBlackHoleStop, true);
-    assert.equal(bhRoute.legs[1].fromIsBlackHole, true);
-    assert.equal(bhRoute.legs[1].fromCanSolarScoop, false);
-  }
+  assert.equal(bhRoute.reachable, true);
+  assert.equal(bhRoute.totalJumps, 2);
+  assert.equal(bhRoute.hasBlackHoleStop, true);
+  assert.equal(bhRoute.legs[1].fromIsBlackHole, true);
+  assert.equal(bhRoute.legs[1].fromCanSolarScoop, false);
 });
 
 test('visited market memory records docked station prices, computes arbitrage spreads, and persists across save/load', () => {
-  const sector = generateGalaxySector(1984);
-  const lave = sector[0]; // Rich Agricultural
-  const leesti = sector[1]; // Rich Industrial
+  const sector = generateGalaxySector(482910);
+  const lave = sector.find((s) => s.economy === 'Rich Agricultural')!;
+  const leesti = sector.find((s) => s.economy === 'Rich Industrial')!;
 
   let state = createInitialTradingState(lave);
-  assert.ok(state.visitedMarkets?.[lave.id], 'Initial Lave market should be logged');
+  assert.ok(state.visitedMarkets?.[lave.id], 'Initial starter market should be logged');
 
   // Simulate docking at Leesti with updated market tick
   const leestiMarket = createStationMarket(leesti, 3);
@@ -1504,9 +1524,13 @@ test('visited market memory records docked station prices, computes arbitrage sp
 });
 
 test('shipyard progression supports 4 distinct ship classes with Tech Level / Economy gating, 75% trade-in, module auto-transfer, and dynamic jump range', () => {
-  const sector = generateGalaxySector(1984);
-  const lave = sector[0]; // TL 6, Rich Agricultural
-  const leesti = sector[1]; // TL 10, Rich Industrial
+  const sector = generateGalaxySector(482910);
+  const lave = {
+    ...(sector.find((s) => s.economy === 'Rich Agricultural') ?? sector[0]),
+    techLevel: 6,
+    economy: 'Rich Agricultural' as const,
+  };
+  const leesti = sector.find((s) => s.economy === 'Rich Industrial') ?? sector[1];
   const poorAgri = { ...lave, id: 'test-poor-agri', techLevel: 2, economy: 'Poor Agricultural' as const };
   const richTech = { ...leesti, id: 'test-high-tech', techLevel: 11, economy: 'High-Tech' as const };
 
@@ -1652,12 +1676,7 @@ test('canonical 7 factions form regional clusters, distribute The Unaligned inde
     'The Unaligned',
   ];
   assert.deepEqual([...CANONICAL_FACTIONS], expectedCanonical);
-
-  // Lave (sys-0) remains Terran Directorate Coriolis Trade Hub
-  assert.equal(sector[0].name, 'Lave');
-  assert.equal(sector[0].faction, 'The Terran Directorate');
-  assert.equal(sector[0].inhabitants, 'The Terran Directorate');
-  assert.equal(sector[0].stationArchetype, 'coriolis');
+  assert.notEqual(sector[0].faction, 'The Unaligned');
 
   // Every canonical faction and every station archetype appears across the 64 systems
   const factionCounts = new Map<string, number>();
@@ -1707,8 +1726,8 @@ test('canonical 7 factions form regional clusters, distribute The Unaligned inde
 });
 
 test('faction standing tiers, approach comms hails, fuel/repair discounts, and saveState migration work cleanly', () => {
-  const sector = generateGalaxySector(1984);
-  const lave = sector[0]; // The Terran Directorate
+  const sector = generateGalaxySector(482910);
+  const lave = sector.find((s) => s.faction === 'The Terran Directorate')!;
   let state = { ...createInitialTradingState(lave), credits: 500, fuel: 2.0, hull: 60 };
 
   // Tier 0 at start (0% discount)
@@ -2291,6 +2310,8 @@ test('NEXUS 1.0 selectors expose live ship, cargo, navigation, and masked 64-sys
     sunDistanceMeters: 38000,
     shipId: 'courier',
     shipName: 'Kestrel Courier',
+    captainName: DEFAULT_CAPTAIN_NAME,
+    customShipName: DEFAULT_SHIP_CUSTOM_NAME,
     upgrades: trading.upgrades,
     asteroidsCleared: 2,
     pirateKills: 3,
@@ -2737,7 +2758,12 @@ test('mapViewport zoom toward cursor, pan clamping, fit-route, search ranking, a
   }
 
   // 4. Search ranks exact/prefix matches before substring matches
-  const laveMatches = filterAndRankSearchSystems(sector, 'lave', leesti, distanceLY);
+  const laveMatches = filterAndRankSearchSystems(
+    sector,
+    lave.name.toLowerCase(),
+    leesti,
+    distanceLY
+  );
   assert.equal(laveMatches[0].id, lave.id);
 
   // 5. Adaptive label culling hides unimportant outer labels at zoom=1, reveals more at zoom=3, and avoids overlaps
@@ -2823,6 +2849,8 @@ test('NEXUS overview reports live flight/autopilot statuses and selectNexusLiveA
     sunDistanceMeters: 30000,
     shipId: 'courier',
     shipName: 'Kestrel Courier',
+    captainName: DEFAULT_CAPTAIN_NAME,
+    customShipName: DEFAULT_SHIP_CUSTOM_NAME,
     upgrades: trading.upgrades,
     asteroidsCleared: 0,
     pirateKills: 0,
@@ -3278,91 +3306,23 @@ test('planet cloud layers and concentric rings animate with differential drift a
   assert.ok(Math.abs(delta0) > Math.abs(delta1) && Math.abs(delta1) > Math.abs(delta2));
 });
 
-test('star types and binary companions derive deterministically without altering galaxy names, economies, or factions', () => {
-  const sectorA = generateGalaxySector(1984);
-  const sectorB = generateGalaxySector(1984);
+test('star types and binary companions derive deterministically per seed without colliding system names', () => {
+  const sectorA = generateGalaxySector(482910);
+  const sectorB = generateGalaxySector(482910);
   assert.equal(sectorA.length, 64);
 
-  // Lave stays classic Yellow Star without companion
-  assert.equal(sectorA[0].name, 'Lave');
-  assert.equal(sectorA[0].starType, 'yellow_star');
-  assert.equal(sectorA[0].binaryCompanion ?? null, null);
-
   // Every system gets an identical starType and binaryCompanion across repeated derivations
+  const uniqueNames = new Set(sectorA.map((s) => s.name));
+  assert.equal(uniqueNames.size, 64, 'All 64 shuffled system names must remain unique');
+
   for (let i = 0; i < sectorA.length; i++) {
+    assert.equal(sectorA[i].sectorSeed, 482910);
     assert.equal(sectorA[i].starType, sectorB[i].starType);
     assert.deepEqual(sectorA[i].binaryCompanion, sectorB[i].binaryCompanion);
-    const rederived = deriveStarProfile(i, sectorA[i].stellarClass, 1984);
+    const rederived = deriveStarProfile(i, sectorA[i].stellarClass, 482910);
     assert.equal(sectorA[i].starType, rederived.starType);
     assert.deepEqual(sectorA[i].binaryCompanion ?? null, rederived.binaryCompanion);
   }
-
-  // Replicate exact pre-star-type mulberry32(1984) sequence to guarantee coordinates, economies, tech levels, and factions did not shift
-  let a = 1984 >>> 0;
-  const legacyRand = () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  const legacyEconomies = [
-    'Rich Agricultural',
-    'Rich Industrial',
-    'High-Tech',
-    'Mining',
-    'Poor Agricultural',
-    'Poor Industrial',
-  ] as const;
-  const legacyPlaced: Array<{ x: number; y: number }> = [];
-  for (let i = 0; i < 64; i++) {
-    let lx = 0;
-    let ly = 0;
-    if (i === 0) {
-      lx = 14.0;
-      ly = 11.0;
-    } else if (i <= 7) {
-      const ang = ((i - 1) / 7) * Math.PI * 2 + (legacyRand() - 0.5) * 0.35;
-      const dist = 2.6 + legacyRand() * 3.7;
-      lx = 14.0 + Math.cos(ang) * dist;
-      ly = 11.0 + Math.sin(ang) * dist;
-    } else {
-      let placed = false;
-      for (let attempt = 0; attempt < 25 && !placed; attempt++) {
-        const cx = 1.4 + legacyRand() * 25.2;
-        const cy = 1.4 + legacyRand() * 19.2;
-        if (!legacyPlaced.some((p) => Math.hypot(p.x - cx, p.y - cy) < 1.65) || attempt === 24) {
-          lx = cx;
-          ly = cy;
-          placed = true;
-        }
-      }
-    }
-    legacyPlaced.push({ x: Math.round(lx * 10) / 10, y: Math.round(ly * 10) / 10 });
-    const econ =
-      i === 0
-        ? 'Rich Agricultural'
-        : i === 1
-          ? 'Rich Industrial'
-          : i === 2
-            ? 'High-Tech'
-            : i === 3
-              ? 'Mining'
-              : legacyEconomies[Math.floor(legacyRand() * legacyEconomies.length)];
-    let tech = 2 + Math.floor(legacyRand() * 9);
-    if (econ === 'High-Tech') tech = 9 + Math.floor(legacyRand() * 4);
-    else if (econ === 'Rich Industrial') tech = 7 + Math.floor(legacyRand() * 4);
-    else if (econ === 'Poor Agricultural') tech = 1 + Math.floor(legacyRand() * 4);
-    if (i > 0) Math.floor(legacyRand() * 6);
-
-    assert.equal(sectorA[i].x, Math.round(lx * 10) / 10);
-    assert.equal(sectorA[i].y, Math.round(ly * 10) / 10);
-    assert.equal(sectorA[i].economy, econ);
-    assert.equal(sectorA[i].techLevel, Math.min(12, Math.max(1, tech)));
-  }
-  assert.equal(sectorA[1].name, 'Leesti');
-  assert.equal(sectorA[4].stellarClass, 'black_hole');
-  assert.equal(sectorA[6].stellarClass, 'pulsar');
 
   // Verify diverse star types and binary companions exist across the sector
   const typesPresent = new Set(sectorA.map((s) => s.starType));
@@ -3455,6 +3415,278 @@ test('star map hides star type until discovered and sky/backdrop reflect primary
   assert.notEqual(palRed.bandSecondaryHex, palBlue.bandSecondaryHex);
   assert.ok(palBlue.bandIntensity > 0.2 && palBlue.bandIntensity < 0.6);
 });
+
+test('per-seed randomization varies starter system, names, phenomena, and 3D layout while persisting sectorSeed in saveState', () => {
+  const rolledA = rollRandomSectorSeed();
+  const rolledB = rollRandomSectorSeed(rolledA);
+  assert.ok(rolledA >= 100000 && rolledA <= 999999);
+  assert.ok(rolledB >= 100000 && rolledB <= 999999);
+  assert.notEqual(rolledA, DEFAULT_SECTOR_SEED);
+  assert.notEqual(rolledB, DEFAULT_SECTOR_SEED);
+  assert.notEqual(rolledA, rolledB);
+
+  const sampleSeeds = [104219, 284910, 519302, 742815, 883411, 964023];
+  const starterNames = new Set<string>();
+  const starterEconomies = new Set<string>();
+  const starterFactions = new Set<string>();
+  const starterStarTypes = new Set<string>();
+
+  for (const seed of sampleSeeds) {
+    const sector = generateGalaxySector(seed);
+    const starter = sector[0];
+    starterNames.add(starter.name);
+    starterEconomies.add(starter.economy);
+    starterFactions.add(starter.faction);
+    starterStarTypes.add(starter.starType!);
+
+    // Safe-spawn guardrails for any randomized starter system
+    assert.equal(starter.stellarClass, 'standard');
+    assert.equal(starter.anomalyType, null);
+    assert.notEqual(starter.securityLevel, 'Anarchy');
+    assert.notEqual(starter.faction, 'The Unaligned');
+
+    const reachableNeighbors = sector.filter(
+      (s) => canJumpToSystem(starter, s, MAX_JUMP_RANGE_LY).ok
+    );
+    assert.ok(
+      reachableNeighbors.length >= 4,
+      `Seed ${seed} starter must have >= 4 reachable neighbors`
+    );
+    const distinctNeighborEconomies = new Set(reachableNeighbors.map((s) => s.economy));
+    assert.ok(
+      distinctNeighborEconomies.size >= 3,
+      `Seed ${seed} should offer diverse nearby economies`
+    );
+  }
+
+  assert.ok(starterNames.size >= 4, 'Starter system name should vary across seeds');
+  assert.ok(starterEconomies.size >= 3, 'Starter economy should vary across seeds');
+  assert.ok(starterFactions.size >= 3, 'Starter faction should vary across seeds');
+  assert.ok(starterStarTypes.size >= 3, 'Starter star type should vary across seeds');
+
+  // 3D layout varies across sector seeds
+  const sector1 = generateGalaxySector(104219);
+  const sector2 = generateGalaxySector(742815);
+  const layout1 = generateSystemLayout(sector1[0]);
+  const layout2 = generateSystemLayout(sector2[0]);
+  assert.notEqual(layout1.planets[0].seed, layout2.planets[0].seed);
+
+  // Save/load round-trip preserves sectorSeed and regenerates identical system
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+
+  assert.equal(readSavedSectorSeed(mockStorage), null);
+  const activeSys = sector1[5];
+  const initialTrading = createInitialTradingState(activeSys);
+  saveGameToStorage(initialTrading, activeSys, mockStorage);
+
+  const restoredSeed = readSavedSectorSeed(mockStorage);
+  assert.equal(restoredSeed, 104219);
+
+  const rebuiltSector = generateGalaxySector(restoredSeed!);
+  const loaded = loadGameFromStorage(rebuiltSector, mockStorage)!;
+  assert.equal(loaded.sectorSeed, 104219);
+  assert.equal(loaded.system.name, activeSys.name);
+  assert.equal(loaded.system.faction, activeSys.faction);
+
+  // Legacy saves without sectorSeed default cleanly to DEFAULT_SECTOR_SEED (1984)
+  const rawSaved = JSON.parse(mem.get(SAVE_STORAGE_KEY)!) as Record<string, unknown>;
+  delete rawSaved.sectorSeed;
+  mem.set(SAVE_STORAGE_KEY, JSON.stringify(rawSaved));
+  assert.equal(readSavedSectorSeed(mockStorage), DEFAULT_SECTOR_SEED);
+});
+
+test('Commander and Ship identity utilities sanitize bounds, roll varied names, and parse seeds cleanly', () => {
+  assert.equal(sanitizeCaptainName('   '), DEFAULT_CAPTAIN_NAME);
+  assert.equal(sanitizeCaptainName('  Aria   Voss  '), 'Aria Voss');
+  assert.equal(
+    sanitizeCaptainName('A'.repeat(MAX_IDENTITY_NAME_LENGTH + 12)).length,
+    MAX_IDENTITY_NAME_LENGTH
+  );
+
+  assert.equal(sanitizeShipCustomName(''), DEFAULT_SHIP_CUSTOM_NAME);
+  assert.equal(sanitizeShipCustomName('  Onyx   Kestrel '), 'Onyx Kestrel');
+
+  assert.equal(formatCommanderCallsign('Nadia Reyes'), 'CMDR Nadia Reyes');
+  assert.equal(formatCommanderCallsign('CMDR Elena'), 'CMDR Elena');
+  assert.equal(formatCommanderCallsign('Captain Vance'), 'Captain Vance');
+
+  const rolledCaptain = rollRandomCaptainName('Elena Vance');
+  assert.ok(rolledCaptain.length > 3 && rolledCaptain !== 'Elena Vance');
+
+  const rolledShip = rollRandomShipName('Starlight Runner');
+  assert.ok(rolledShip.length > 3 && rolledShip !== 'Starlight Runner');
+
+  const pair = rollRandomCareerIdentity();
+  assert.ok(pair.captainName.length > 0 && pair.customShipName.length > 0);
+
+  assert.equal(parseSectorSeedInput('   '), null);
+  assert.equal(parseSectorSeedInput('0'), null);
+  assert.equal(parseSectorSeedInput('482910'), 482910);
+  const phraseSeedA = parseSectorSeedInput('POLY VOID');
+  const phraseSeedB = parseSectorSeedInput('POLY VOID');
+  const phraseSeedC = parseSectorSeedInput('CORIOLIS');
+  assert.ok(phraseSeedA !== null && phraseSeedA >= 100000);
+  assert.equal(phraseSeedA, phraseSeedB);
+  assert.notEqual(phraseSeedA, phraseSeedC);
+});
+
+test('Custom Captain Name and Ship Name persist through saves, ship upgrades, and NEXUS selectors', () => {
+  const sector = generateGalaxySector(554321);
+  const starter = sector[0];
+  const highTechSys =
+    sector.find((s) => s.economy === 'High-Tech' && s.techLevel >= 9) ?? sector[1];
+
+  const created = createInitialTradingState(starter, {
+    captainName: '  Soren Mercer  ',
+    customShipName: '  Halcyon Drift  ',
+  });
+  assert.equal(created.captainName, 'Soren Mercer');
+  assert.equal(created.customShipName, 'Halcyon Drift');
+
+  // Persist & restore with custom identity intact
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+  saveGameToStorage(created, starter, mockStorage);
+  const loaded = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(loaded.trading.captainName, 'Soren Mercer');
+  assert.equal(loaded.trading.customShipName, 'Halcyon Drift');
+
+  // Legacy saves without captainName / customShipName fall back cleanly
+  const rawSaved = JSON.parse(mem.get(SAVE_STORAGE_KEY)!) as Record<string, unknown>;
+  delete rawSaved.captainName;
+  delete rawSaved.customShipName;
+  mem.set(SAVE_STORAGE_KEY, JSON.stringify(rawSaved));
+  const legacyLoaded = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(legacyLoaded.trading.captainName, DEFAULT_CAPTAIN_NAME);
+  assert.equal(legacyLoaded.trading.customShipName, DEFAULT_SHIP_CUSTOM_NAME);
+
+  // Upgrading hull class preserves the Captain Name and custom Ship Name
+  const richState = { ...created, credits: 5000 };
+  const upgraded = purchaseShipClass(richState, 'cobra_mk3', highTechSys);
+  assert.equal(upgraded.ok, true);
+  assert.equal(upgraded.state.shipId, 'cobra_mk3');
+  assert.equal(upgraded.state.captainName, 'Soren Mercer');
+  assert.equal(upgraded.state.customShipName, 'Halcyon Drift');
+
+  // NEXUS selectors surface customShipName & captainName alongside ship class
+  const hudStub: HudSnapshot = {
+    phase: 'playing',
+    isDocked: false,
+    speedMps: 100,
+    maxSpeedMps: 245,
+    throttle: 0.4,
+    cruiseActive: false,
+    canEngageCruise: true,
+    massLockBodyName: null,
+    hull: upgraded.state.hull,
+    maxHull: upgraded.state.maxHull,
+    shield: upgraded.state.maxHull,
+    maxShield: upgraded.state.maxHull,
+    weaponHeat: 0,
+    credits: upgraded.state.credits,
+    cargoUsed: 0,
+    cargoCapacity: upgraded.state.cargoCapacity,
+    fuel: upgraded.state.fuel,
+    maxFuel: upgraded.state.maxFuel,
+    currentSystemId: starter.id,
+    currentSystemName: starter.name,
+    currentSystemEconomy: starter.economy,
+    currentSystemSecurity: starter.securityLevel,
+    currentSystemFaction: starter.faction,
+    currentStationArchetype: starter.stationArchetype,
+    currentStationName: starter.stationName,
+    currentStellarClass: starter.stellarClass,
+    currentAnomalyType: starter.anomalyType,
+    currentAnomalyName: starter.anomalyName ?? null,
+    gravityPullPct: 0,
+    selectedJumpSystemName: null,
+    selectedJumpDistanceLY: null,
+    canJumpSelected: false,
+    autoDockActive: false,
+    canAutoDock: false,
+    hyperspaceCountdown: null,
+    hyperspaceFlash: 0,
+    isScoopingFuel: false,
+    sunDistanceMeters: 32000,
+    shipId: 'cobra_mk3',
+    shipName: 'Cobra Mk III',
+    captainName: 'Soren Mercer',
+    customShipName: 'Halcyon Drift',
+    upgrades: upgraded.state.upgrades,
+    asteroidsCleared: 0,
+    pirateKills: 0,
+    combatRank: 'Harmless',
+    activePirateCount: 0,
+    activePatrolCount: 0,
+    activeCommercialCount: 0,
+    hostileMarkers: [],
+    distanceFlownKm: 1.2,
+    invertPitch: false,
+    mouseSteerEnabled: true,
+    mouseSteerActive: false,
+    gimbalLocked: false,
+    cameraMode: 'cockpit',
+    visualQuality: 'high',
+    muted: false,
+    volume: 0.7,
+    voiceEnabled: true,
+    target: null,
+    waypoints: [],
+    lockedWaypointId: 'station-bay',
+    docking: {
+      distanceMeters: 4000,
+      speedMps: 100,
+      lateralOffset: 0,
+      facingAngleDeg: 0,
+      corridorAngleDeg: 0,
+      isSpeedSafe: true,
+      isCorridorAligned: false,
+      isOrientationAligned: false,
+      isReadyToDock: false,
+      isInsideBay: false,
+      statusLabel: 'APPROACH',
+    },
+    alertMessage: null,
+    activeContracts: [],
+  };
+
+  const overview = selectNexusOverview({
+    hud: hudStub,
+    trading: upgraded.state,
+    systems: sector,
+    currentSystem: starter,
+    selectedMapSystem: null,
+    routeDestSystem: null,
+    activeRoutePlan: null,
+  });
+  assert.equal(overview.vesselInfo.customShipName, 'Halcyon Drift');
+  assert.equal(overview.vesselInfo.shipClassName, 'Cobra Mk III');
+  assert.equal(overview.vesselInfo.captainName, 'Soren Mercer');
+  assert.equal(overview.pilotInfo.captainName, 'Soren Mercer');
+
+  const shipDetails = selectNexusShipDetails(hudStub, upgraded.state);
+  assert.equal(shipDetails.identification.customShipName, 'Halcyon Drift');
+  assert.equal(shipDetails.identification.shipName, 'Cobra Mk III');
+  assert.equal(shipDetails.identification.captainName, 'Soren Mercer');
+});
+
 
 
 

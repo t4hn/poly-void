@@ -265,13 +265,6 @@ export function deriveStarProfile(
       binaryCompanion: null,
     };
   }
-  if (index === 0) {
-    return {
-      starType: 'yellow_star',
-      primary: STAR_CATALOG.yellow_star,
-      binaryCompanion: null,
-    };
-  }
 
   const rand = starProfileRand(index, seed);
   const typeRoll = rand();
@@ -348,7 +341,10 @@ export function deriveStarProfile(
 }
 
 export function resolveSystemStarProfile(
-  system: Pick<StarSystem, 'index' | 'stellarClass' | 'starType' | 'binaryCompanion'>,
+  system: Pick<
+    StarSystem,
+    'index' | 'stellarClass' | 'starType' | 'binaryCompanion' | 'sectorSeed'
+  >,
   seed = 1984
 ): DerivedStarProfile {
   if (system.starType && STAR_CATALOG[system.starType]) {
@@ -358,7 +354,7 @@ export function resolveSystemStarProfile(
       binaryCompanion: system.binaryCompanion ?? null,
     };
   }
-  return deriveStarProfile(system.index, system.stellarClass, seed);
+  return deriveStarProfile(system.index, system.stellarClass, system.sectorSeed ?? seed);
 }
 
 export function formatStarTypeLabel(

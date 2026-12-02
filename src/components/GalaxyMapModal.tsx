@@ -58,6 +58,7 @@ import { FadeOverlay } from './FadeOverlay';
 interface GalaxyMapModalProps {
   open: boolean;
   systems: StarSystem[];
+  sectorSeed?: number;
   currentSystem: StarSystem;
   selectedSystem: StarSystem | null;
   routePlan?: MultiHopRoutePlan | null;
@@ -94,6 +95,7 @@ function prefersReducedMotion(): boolean {
 export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
   open,
   systems,
+  sectorSeed,
   currentSystem,
   selectedSystem,
   routePlan: externalRoutePlan,
@@ -750,6 +752,8 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
   const maxRangeRadiusPx = maxFuel * MAP_LY_PX;
   const fuelRangeRadiusPx = Math.min(maxFuel, fuel) * MAP_LY_PX;
 
+  const resolvedSeed = sectorSeed ?? currentSystem.sectorSeed ?? systems[0]?.sectorSeed;
+
   return (
     <FadeOverlay open={open} zIndexClass={isDocked ? 'z-40' : 'z-30'}>
       <div
@@ -760,8 +764,11 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
         {/* Header */}
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-700/70">
           <div>
-            <div className="font-mono-tech text-[11px] tracking-[0.22em] uppercase text-[var(--hud-accent)]">
-              Astrogation Chart · {systems.length} Systems · {Object.keys(visitedMarkets).length} Logged Markets
+            <div
+              data-testid="map-sector-seed"
+              className="font-mono-tech text-[11px] tracking-[0.22em] uppercase text-[var(--hud-accent)]"
+            >
+              Astrogation Chart · {systems.length} Systems{resolvedSeed ? ` · Seed #${resolvedSeed}` : ''} · {Object.keys(visitedMarkets).length} Logged Markets
             </div>
             <h2 className="text-xl md:text-2xl font-bold tracking-wide text-slate-50 mt-0.5">
               Sector Galactic Map

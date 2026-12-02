@@ -33,6 +33,12 @@ import {
 } from './commercial';
 import { canJumpToSystem, MAX_JUMP_RANGE_LY } from './galaxy';
 import { getApproachCommsHail, getFactionSpec, getStationArchetypeLabel } from './factions';
+import {
+  DEFAULT_CAPTAIN_NAME,
+  DEFAULT_SHIP_CUSTOM_NAME,
+  sanitizeCaptainName,
+  sanitizeShipCustomName,
+} from './identity';
 import { detectSoftwareGl } from './LowPolyHelpers';
 import {
   type MidDebrisContact,
@@ -209,6 +215,8 @@ export class SpaceSimEngine {
   private systemLayout: SystemLayoutPlan;
   private selectedJumpSystem: StarSystem | null = null;
   private shipId: ShipClassId = DEFAULT_SHIP_ID;
+  private captainName = DEFAULT_CAPTAIN_NAME;
+  private customShipName = DEFAULT_SHIP_CUSTOM_NAME;
   private upgrades: ShipUpgrades = createDefaultUpgrades();
   private lockedWaypointId = 'station-bay';
 
@@ -468,6 +476,8 @@ export class SpaceSimEngine {
     maxFuel: number;
     hull: number;
     shipId?: ShipClassId;
+    captainName?: string;
+    customShipName?: string;
     pirateKills?: number;
     upgrades: ShipUpgrades;
     system: StarSystem;
@@ -489,6 +499,12 @@ export class SpaceSimEngine {
       this.factionReputation = { ...meta.factionReputation };
     }
     this.shipId = meta.shipId ?? DEFAULT_SHIP_ID;
+    if (meta.captainName !== undefined) {
+      this.captainName = sanitizeCaptainName(meta.captainName);
+    }
+    if (meta.customShipName !== undefined) {
+      this.customShipName = sanitizeShipCustomName(meta.customShipName);
+    }
     this.upgrades = { ...meta.upgrades };
     this.ship.setShipClass(this.shipId);
     this.ship.applyUpgrades(this.upgrades);
@@ -1029,6 +1045,8 @@ export class SpaceSimEngine {
     this.wasCruiseActive = false;
     this.selectedJumpSystem = null;
     this.shipId = DEFAULT_SHIP_ID;
+    this.captainName = DEFAULT_CAPTAIN_NAME;
+    this.customShipName = DEFAULT_SHIP_CUSTOM_NAME;
     this.upgrades = createDefaultUpgrades();
     this.activeContracts = [];
     this.spawnedBountyContractIds.clear();
@@ -2860,6 +2878,8 @@ export class SpaceSimEngine {
       sunDistanceMeters: this.sunDistanceMeters,
       shipId: this.shipId,
       shipName: getShipClassSpec(this.shipId).name,
+      captainName: this.captainName,
+      customShipName: this.customShipName,
       upgrades: { ...this.upgrades },
       asteroidsCleared: this.asteroidsCleared,
       pirateKills: this.pirateKills,

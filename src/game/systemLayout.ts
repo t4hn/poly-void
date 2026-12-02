@@ -142,19 +142,22 @@ function isAgriOrHighTech(economy: EconomyType): boolean {
 }
 
 export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
-  const rand = seededRand(system.index * 7919 + system.techLevel * 131);
+  const sectorSeed = system.sectorSeed ?? 1984;
+  const rand = seededRand(
+    (sectorSeed ^ Math.imul(system.index + 1, 7919) ^ Math.imul(system.techLevel + 3, 131)) >>> 0
+  );
 
   const sunPosition: Vec3Like = { x: 0, y: 0, z: 0 };
-  const starProfile = resolveSystemStarProfile(system);
+  const starProfile = resolveSystemStarProfile(system, sectorSeed);
   const { sunRadius, sunThermalRadius, sunScoopRadius, sunGravityRadius } = computeStarRadii(
     system.stellarClass,
     starProfile.starType
   );
 
-  // Always 1 to 3 planets; starter system (Lave) and major hubs get 3 planets
+  // Always 1 to 3 planets; starter system and major hubs get 2-3 planets
   const planetCount =
     system.index === 0
-      ? 3
+      ? 2 + Math.floor(rand() * 2)
       : system.index === 1 || system.index === 2
         ? 3
         : 1 + Math.floor(rand() * 3);
@@ -238,7 +241,7 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
     isPrimary: true,
     position: primaryPos,
     radius: primaryRadius,
-    seed: system.index * 37 + 11,
+    seed: (sectorSeed + system.index * 37 + 11) >>> 0,
     primaryColorHex: primaryPalette.primary,
     secondaryColorHex: primaryPalette.secondary,
     accentColorHex: primaryPalette.accent,
@@ -293,7 +296,7 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
       isPrimary: false,
       position: pos,
       radius,
-      seed: system.index * 53 + p * 97,
+      seed: (sectorSeed + system.index * 53 + p * 97) >>> 0,
       primaryColorHex: pal.primary,
       secondaryColorHex: pal.secondary,
       accentColorHex: pal.accent,
@@ -329,7 +332,7 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
       },
       radius: 1350,
       asteroidCount: 22,
-      seed: system.index * 101 + 7,
+      seed: (sectorSeed + system.index * 101 + 7) >>> 0,
     });
   } else {
     // Single-planet system: place asteroid belt in a separate orbital arc 16km off to the side
@@ -345,7 +348,7 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
       },
       radius: 1350,
       asteroidCount: 24,
-      seed: system.index * 101 + 7,
+      seed: (sectorSeed + system.index * 101 + 7) >>> 0,
     });
   }
 
@@ -362,7 +365,7 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
       },
       radius: 1150,
       asteroidCount: 14,
-      seed: system.index * 149 + 19,
+      seed: (sectorSeed + system.index * 149 + 19) >>> 0,
     });
   }
 
@@ -383,7 +386,7 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
           z: midZ + rightZ * 8200,
         },
         radius: 195,
-        seed: system.index * 173 + 29,
+        seed: (sectorSeed + system.index * 173 + 29) >>> 0,
         paletteHex: system.anomalyPaletteHex ?? 0x67e8f9,
       };
     } else if (system.anomalyType === 'nebula') {
@@ -396,7 +399,7 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
           z: midZ - rightZ * 9200,
         },
         radius: 3400,
-        seed: system.index * 211 + 43,
+        seed: (sectorSeed + system.index * 211 + 43) >>> 0,
         paletteHex: system.anomalyPaletteHex ?? 0xf43f5e,
       };
     } else if (system.anomalyType === 'derelict') {
@@ -409,7 +412,7 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
           z: midZ + rightZ * 7600,
         },
         radius: 540,
-        seed: system.index * 263 + 61,
+        seed: (sectorSeed + system.index * 263 + 61) >>> 0,
         paletteHex: system.anomalyPaletteHex ?? 0xf59e0b,
       };
     }
