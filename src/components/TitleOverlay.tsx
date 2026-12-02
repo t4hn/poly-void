@@ -247,18 +247,31 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
             {/* Primary & Secondary Actions */}
             <div className="space-y-2.5">
               {savedSummary ? (
-                <button
-                  type="button"
-                  data-start="true"
-                  data-testid="title-continue-btn"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onContinue();
-                  }}
-                  className="w-full min-h-[44px] rounded-md px-5 py-2.5 hud-btn-primary border font-bold tracking-[0.18em] text-sm uppercase transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Continue Flight
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-start="true"
+                    data-testid="title-continue-btn"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onContinue();
+                    }}
+                    className="w-full min-h-[44px] rounded-md px-5 py-2.5 hud-btn-primary border font-bold tracking-[0.18em] text-sm uppercase transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Continue Flight
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="title-new-game-btn"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      onEnterCreate();
+                    }}
+                    className="w-full min-h-[40px] rounded-md px-3.5 py-2 font-mono-tech text-xs tracking-[0.14em] uppercase border bg-[#090d16]/85 border-slate-600/60 text-slate-200 hud-btn-ghost transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    New Game
+                  </button>
+                </>
               ) : (
                 <button
                   type="button"
@@ -273,39 +286,6 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
                   New Game
                 </button>
               )}
-
-              <div className="flex items-center gap-2.5">
-                {savedSummary && (
-                  <button
-                    type="button"
-                    data-testid="title-new-game-btn"
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      onEnterCreate();
-                    }}
-                    className="flex-1 min-h-[40px] rounded-md px-3.5 py-2 font-mono-tech text-xs tracking-[0.14em] uppercase border bg-[#090d16]/85 border-slate-600/60 text-slate-200 hud-btn-ghost transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    New Game
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  data-testid="title-pitch-btn"
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    onToggleInvertPitch();
-                  }}
-                  aria-pressed={invertPitch}
-                  className={`flex-1 min-h-[40px] rounded-md px-3.5 py-2 font-mono-tech text-xs tracking-[0.12em] uppercase border transition-colors cursor-pointer whitespace-nowrap ${
-                    invertPitch
-                      ? 'bg-amber-500/20 border-amber-400/70 text-amber-200'
-                      : 'bg-[#090d16]/85 border-slate-600/60 text-slate-300 hud-btn-ghost'
-                  }`}
-                >
-                  Pitch: {invertPitch ? 'Inverted' : 'Standard'}
-                </button>
-              </div>
             </div>
           </section>
         ) : (
