@@ -1,3 +1,4 @@
+import { formatStarTypeLabel } from './starCatalog';
 import type {
   EconomyType,
   SpaceAnomalyType,
@@ -258,7 +259,10 @@ export interface VisiblePhenomenaInfo {
 }
 
 export function getVisibleSystemPhenomena(
-  system: Pick<StarSystem, 'id' | 'stellarClass' | 'anomalyType' | 'anomalyName'>,
+  system: Pick<
+    StarSystem,
+    'id' | 'stellarClass' | 'anomalyType' | 'anomalyName' | 'starType' | 'binaryCompanion'
+  > & { index?: number },
   discoveredIds: string[] | undefined
 ): VisiblePhenomenaInfo {
   const isDiscovered = (discoveredIds ?? ['sys-0']).includes(system.id);
@@ -278,7 +282,12 @@ export function getVisibleSystemPhenomena(
       ? 'Black Hole Singularity'
       : system.stellarClass === 'pulsar'
         ? 'Spinning Pulsar'
-        : 'Main Sequence Star';
+        : formatStarTypeLabel({
+            index: system.index ?? 0,
+            stellarClass: system.stellarClass,
+            starType: system.starType,
+            binaryCompanion: system.binaryCompanion,
+          });
 
   const anomalyLabel =
     system.anomalyType === 'comet'

@@ -1,4 +1,4 @@
-import { BLACK_HOLE_PULL_RADIUS_M } from './phenomena';
+import { computeStarRadii, resolveSystemStarProfile } from './starCatalog';
 import type {
   EconomyType,
   PlanetArchetype,
@@ -145,11 +145,11 @@ export function generateSystemLayout(system: StarSystem): SystemLayoutPlan {
   const rand = seededRand(system.index * 7919 + system.techLevel * 131);
 
   const sunPosition: Vec3Like = { x: 0, y: 0, z: 0 };
-  const sunRadius = system.stellarClass === 'pulsar' ? 920 : 1400;
-  const sunThermalRadius = system.stellarClass === 'black_hole' ? 1750 : 1750;
-  const sunScoopRadius = system.stellarClass === 'black_hole' ? 0 : 3800;
-  const sunGravityRadius =
-    system.stellarClass === 'black_hole' ? BLACK_HOLE_PULL_RADIUS_M : 0;
+  const starProfile = resolveSystemStarProfile(system);
+  const { sunRadius, sunThermalRadius, sunScoopRadius, sunGravityRadius } = computeStarRadii(
+    system.stellarClass,
+    starProfile.starType
+  );
 
   // Always 1 to 3 planets; starter system (Lave) and major hubs get 3 planets
   const planetCount =

@@ -1,6 +1,8 @@
+import { computeStarSkyVoidHex, resolveSystemStarProfile } from './starCatalog';
 import type {
   EconomyType,
   FactionName,
+  PlanetArchetype,
   StarSystem,
   StellarClass,
   Vec3Like,
@@ -178,10 +180,18 @@ export function computeSystemBackdropPalette(system: StarSystem): SystemBackdrop
   const eco = ECONOMY_BACKDROP[system.economy];
   const factionHex = FACTION_ACCENT[system.faction] ?? 0x38bdf8;
   const stellar = STELLAR_ACCENT[system.stellarClass];
+  const starProfile = resolveSystemStarProfile(system);
+  const starSpec = starProfile.primary;
+  const companion = starProfile.binaryCompanion;
 
   let bandPrimaryHex = lerpHexColor(eco.primary, factionHex, 0.22);
-  let bandSecondaryHex = lerpHexColor(eco.secondary, system.sunCoronaHex, 0.24);
-  let coreGlowHex = lerpHexColor(eco.core, system.sunCoronaHex, 0.3);
+  bandPrimaryHex = lerpHexColor(bandPrimaryHex, starSpec.skyTintHex, 0.28);
+  let bandSecondaryHex = lerpHexColor(eco.secondary, starSpec.coronaColorHex, 0.34);
+  let coreGlowHex = lerpHexColor(eco.core, starSpec.coronaColorHex, 0.38);
+
+  if (companion) {
+    bandSecondaryHex = lerpHexColor(bandSecondaryHex, companion.coronaColorHex, 0.22);
+  }
 
   if (system.stellarClass !== 'standard') {
     bandPrimaryHex = lerpHexColor(bandPrimaryHex, stellar.primary, 0.55);
@@ -200,13 +210,17 @@ export function computeSystemBackdropPalette(system: StarSystem): SystemBackdrop
   const bandTiltZ = Math.cos(s * 1.13) * 0.52;
 
   const techRatio = Math.max(0, Math.min(1, (system.techLevel - 1) / 11));
-  const bandIntensity = (0.3 + techRatio * 0.08) * stellar.boost;
-  const nebulaIntensity =
-    (system.anomalyType === 'nebula' ? 0.28 : 0.16 + (system.index % 4) * 0.025) * stellar.boost;
+  const typeBoost = system.stellarClass === 'standard' ? starSpec.backdropBoost : stellar.boost;
+  const bandIntensity = Math.min(0.56, Math.max(0.24, (0.3 + techRatio * 0.08) * typeBoost));
+  const nebulaIntensity = Math.min(
+    0.45,
+    (system.anomalyType === 'nebula' ? 0.28 : 0.16 + (system.index % 4) * 0.025) * typeBoost
+  );
   const dustLaneContrast = system.stellarClass === 'black_hole' ? 0.58 : 0.44;
+  const baseVoidHex = computeStarSkyVoidHex(starProfile.starType, companion?.starType ?? null);
 
   return {
-    baseVoidHex: 0x090d16,
+    baseVoidHex,
     bandPrimaryHex,
     bandSecondaryHex,
     coreGlowHex,
@@ -506,4 +520,131 @@ export function evaluateDebrisContact(
   return out;
 }
 
+export interface PlanetVisualQualityConfig {
+  cloudsEnabled: boolean;
+  cloudDensityScale: number;
+  ringWobbleScale: number;
+  ringDriftScale: number;
+  rimGlowScale: number;
+}
 
+export const PLANET_VISUAL_QUALITY_CONFIGS: Record<VisualQuality, PlanetVisualQualityConfig> = {
+  low: {
+    cloudsEnabled: false,
+    cloudDensityScale: 0,
+    ringWobbleScale: 0.75,
+    ringDriftScale: 1,
+    rimGlowScale: 0.85,
+  },
+  medium: {
+    cloudsEnabled: true,
+    cloudDensityScale: 0.7,
+    ringWobbleScale: 1,
+    ringDriftScale: 1,
+    rimGlowScale: 1,
+  },
+  high: {
+    cloudsEnabled: true,
+    cloudDensityScale: 1,
+    ringWobbleScale: 1,
+    ringDriftScale: 1,
+    rimGlowScale: 1,
+  },
+};
+
+export function getPlanetVisualQualityConfig(quality: VisualQuality): PlanetVisualQualityConfig {
+  return PLANET_VISUAL_QUALITY_CONFIGS[quality];
+}
+
+function smoothstepRange(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+export interface PlanetTerminatorResponse {
+  dayFactor: number;
+  twilightFactor: number;
+  nightFloor: number;
+  rimGlowFactor: number;
+}
+
+export function computePlanetTerminatorResponse(
+  ndotl: number,
+  viewDotNormal: number,
+  rimStrength: number,
+  twilightStrength: number
+): PlanetTerminatorResponse {
+  const dayFactor = smoothstepRange(-0.14, 0.28, ndotl);
+  const twilightFactor = Math.exp(-Math.pow((ndotl - 0.03) / 0.16, 2)) * twilightStrength;
+  const nightFloor = 0.065;
+  const clampedV = Math.max(0, Math.min(1, viewDotNormal));
+  const fresnel = Math.pow(1 - clampedV, 2.7);
+  const sunFacingMask = smoothstepRange(-0.22, 0.55, ndotl);
+  const rimGlowFactor = fresnel * sunFacingMask * Math.max(0, rimStrength);
+  return {
+    dayFactor,
+    twilightFactor,
+    nightFloor,
+    rimGlowFactor,
+  };
+}
+
+export interface PlanetRotationRates {
+  surfaceSpinRadPerSec: number;
+  cloudSpinRadPerSec: number;
+}
+
+export function computePlanetRotationRates(
+  archetype: PlanetArchetype,
+  cloudDensityScale: number
+): PlanetRotationRates {
+  const surfaceSpinRadPerSec = archetype === 'gas_giant' ? 0.018 : 0.011;
+  if (cloudDensityScale <= 0 || (archetype !== 'terrestrial' && archetype !== 'gas_giant')) {
+    return {
+      surfaceSpinRadPerSec,
+      cloudSpinRadPerSec: 0,
+    };
+  }
+  const cloudSpinRadPerSec =
+    archetype === 'gas_giant' ? surfaceSpinRadPerSec * 1.5 : surfaceSpinRadPerSec * 1.78;
+  return {
+    surfaceSpinRadPerSec,
+    cloudSpinRadPerSec,
+  };
+}
+
+export interface RingWobbleAndDrift {
+  tiltX: number;
+  tiltZ: number;
+  bandAngles: [number, number, number];
+}
+
+export function computeRingWobbleAndDrift(
+  baseTiltX: number,
+  baseTiltZ: number,
+  elapsedSec: number,
+  seed: number,
+  wobbleScale: number,
+  driftScale: number,
+  out: RingWobbleAndDrift = { tiltX: 0, tiltZ: 0, bandAngles: [0, 0, 0] }
+): RingWobbleAndDrift {
+  const phase = seed * 0.47;
+  const wScale = Math.max(0, wobbleScale);
+  const dScale = Math.max(0, driftScale);
+
+  out.tiltX =
+    baseTiltX +
+    wScale *
+      (Math.sin(elapsedSec * 0.28 + phase) * 0.026 +
+        Math.sin(elapsedSec * 0.61 + phase * 1.7) * 0.008);
+  out.tiltZ =
+    baseTiltZ +
+    wScale *
+      (Math.cos(elapsedSec * 0.22 + phase * 1.3) * 0.021 +
+        Math.cos(elapsedSec * 0.53 + phase * 0.6) * 0.006);
+
+  out.bandAngles[0] = phase * 0.7 + elapsedSec * 0.024 * dScale;
+  out.bandAngles[1] = phase * 1.3 - elapsedSec * 0.013 * dScale;
+  out.bandAngles[2] = phase * 2.1 + elapsedSec * 0.009 * dScale;
+  return out;
+}

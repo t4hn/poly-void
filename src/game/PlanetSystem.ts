@@ -4,18 +4,40 @@ import {
   createDistantCueTexture,
   createFlatMaterial,
 } from './LowPolyHelpers';
-import { computeLandmarkCueOpacityAndScale } from './spaceDepth';
+import {
+  computeLandmarkCueOpacityAndScale,
+  computePlanetRotationRates,
+  computeRingWobbleAndDrift,
+  getPlanetVisualQualityConfig,
+  type PlanetVisualQualityConfig,
+  type RingWobbleAndDrift,
+} from './spaceDepth';
 import type { PlanetSpec, SystemLayoutPlan } from './systemLayout';
+import type { VisualQuality } from './types';
 
 interface PlanetRuntime {
   spec: PlanetSpec;
   group: THREE.Group;
   bodyMesh: THREE.Mesh;
+  bodyMat: THREE.ShaderMaterial;
+  baseRimStrength: number;
+  cloudMesh: THREE.Mesh | null;
+  cloudGeo: THREE.BufferGeometry | null;
+  cloudTriCount: number;
+  cloudMat: THREE.ShaderMaterial | null;
+  atmoMesh: THREE.Mesh;
+  atmoMat: THREE.ShaderMaterial;
+  baseHaloStrength: number;
+  ringGroup: THREE.Group | null;
+  ringBandMeshes: THREE.Mesh[];
+  ringMats: THREE.ShaderMaterial[];
   cueSprite: THREE.Sprite;
   cueMat: THREE.SpriteMaterial;
   moonPivot: THREE.Group | null;
   moonMesh: THREE.Mesh | null;
+  moonMat: THREE.ShaderMaterial | null;
   spinSpeed: number;
+  cloudSpinSpeed: number;
 }
 
 interface ShuttleRuntime {
@@ -37,10 +59,470 @@ const _tangent = new THREE.Vector3();
 const _up = new THREE.Vector3(0, 1, 0);
 const _lookMat = new THREE.Matrix4();
 const _targetQuat = new THREE.Quaternion();
+const _ringOut: RingWobbleAndDrift = {
+  tiltX: 0,
+  tiltZ: 0,
+  bandAngles: [0, 0, 0],
+};
 
-function createPlanetMesh(spec: PlanetSpec): {
+function createSeededRand(seed: number): () => number {
+  let a = (seed + 79193) >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function createPlanetSurfaceMaterial(params: {
+  sunPos: THREE.Vector3;
+  sunColor: THREE.Color;
+  atmoColorHex: number;
+  isGasGiant: boolean;
+  rimStrength: number;
+  twilightStrength: number;
+  isVolcanic?: boolean;
+}): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uSunPos: { value: params.sunPos.clone() },
+      uSunColor: { value: params.sunColor.clone() },
+      uAtmoColor: { value: new THREE.Color(params.atmoColorHex) },
+      uInvScaleSq: {
+        value: params.isGasGiant
+          ? new THREE.Vector3(1, 1 / (0.91 * 0.91), 1)
+          : new THREE.Vector3(1, 1, 1),
+      },
+      uRimStrength: { value: params.rimStrength },
+      uTwilightStrength: { value: params.twilightStrength },
+      uVolcanicGlow: { value: params.isVolcanic ? 1.0 : 0.0 },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 color;
+      uniform vec3 uInvScaleSq;
+
+      varying vec3 vColor;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vColor = color;
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * (normal * uInvScaleSq));
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSunPos;
+      uniform vec3 uSunColor;
+      uniform vec3 uAtmoColor;
+      uniform float uRimStrength;
+      uniform float uTwilightStrength;
+      uniform float uVolcanicGlow;
+
+      varying vec3 vColor;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vec3 N = normalize(vWorldNormal);
+        vec3 L = normalize(uSunPos - vWorldPos);
+        vec3 V = normalize(cameraPosition - vWorldPos);
+
+        float ndotl = dot(N, L);
+        float dayFactor = smoothstep(-0.14, 0.28, ndotl);
+        float twilight = exp(-pow((ndotl - 0.03) / 0.16, 2.0)) * uTwilightStrength;
+
+        vec3 nightBase = vColor * 0.065;
+        vec3 dayLit = vColor * uSunColor * (1.04 + 0.24 * max(ndotl, 0.0));
+        vec3 col = mix(nightBase, dayLit, dayFactor);
+
+        col += mix(uAtmoColor, uSunColor, 0.34) * twilight * (0.35 + 0.65 * vColor);
+
+        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.7);
+        float sunMask = smoothstep(-0.22, 0.55, ndotl);
+        col += mix(uAtmoColor, uSunColor, 0.22) * fresnel * sunMask * uRimStrength;
+
+        if (uVolcanicGlow > 0.5 && vColor.r > 0.32 && vColor.r > vColor.b * 2.4) {
+          col += vColor * 0.42 * (1.0 - dayFactor * 0.55);
+        }
+
+        gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    fog: false,
+  });
+}
+
+function createAtmosphereHaloMaterial(params: {
+  sunPos: THREE.Vector3;
+  sunColor: THREE.Color;
+  atmoColorHex: number;
+  isGasGiant: boolean;
+  haloStrength: number;
+}): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uSunPos: { value: params.sunPos.clone() },
+      uSunColor: { value: params.sunColor.clone() },
+      uAtmoColor: { value: new THREE.Color(params.atmoColorHex) },
+      uInvScaleSq: {
+        value: params.isGasGiant
+          ? new THREE.Vector3(1, 1 / (0.91 * 0.91), 1)
+          : new THREE.Vector3(1, 1, 1),
+      },
+      uHaloStrength: { value: params.haloStrength },
+    },
+    vertexShader: /* glsl */ `
+      uniform vec3 uInvScaleSq;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * (normal * uInvScaleSq));
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSunPos;
+      uniform vec3 uSunColor;
+      uniform vec3 uAtmoColor;
+      uniform float uHaloStrength;
+
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vec3 N = normalize(vWorldNormal);
+        vec3 L = normalize(uSunPos - vWorldPos);
+        vec3 V = normalize(cameraPosition - vWorldPos);
+
+        float ndotl = dot(N, L);
+        float sunMask = smoothstep(-0.26, 0.45, ndotl);
+        float limb = smoothstep(0.0, 0.33, -dot(N, V));
+        vec3 haloCol = mix(uAtmoColor, uSunColor, 0.24);
+        float alpha = limb * sunMask * uHaloStrength;
+
+        gl_FragColor = vec4(haloCol, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    side: THREE.BackSide,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    fog: false,
+  });
+}
+
+function createCloudLayerMaterial(params: {
+  sunPos: THREE.Vector3;
+  sunColor: THREE.Color;
+  atmoColorHex: number;
+  isGasGiant: boolean;
+  twilightStrength: number;
+}): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uSunPos: { value: params.sunPos.clone() },
+      uSunColor: { value: params.sunColor.clone() },
+      uAtmoColor: { value: new THREE.Color(params.atmoColorHex) },
+      uInvScaleSq: {
+        value: params.isGasGiant
+          ? new THREE.Vector3(1, 1 / (0.91 * 0.91), 1)
+          : new THREE.Vector3(1, 1, 1),
+      },
+      uTwilightStrength: { value: params.twilightStrength },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 color;
+      attribute float aAlpha;
+      uniform vec3 uInvScaleSq;
+
+      varying vec3 vColor;
+      varying float vAlpha;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vColor = color;
+        vAlpha = aAlpha;
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * (normal * uInvScaleSq));
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSunPos;
+      uniform vec3 uSunColor;
+      uniform vec3 uAtmoColor;
+      uniform float uTwilightStrength;
+
+      varying vec3 vColor;
+      varying float vAlpha;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vec3 N = normalize(vWorldNormal);
+        vec3 L = normalize(uSunPos - vWorldPos);
+
+        float ndotl = dot(N, L);
+        float dayFactor = smoothstep(-0.14, 0.28, ndotl);
+        float twilight = exp(-pow((ndotl - 0.03) / 0.16, 2.0)) * uTwilightStrength;
+
+        vec3 nightCol = vColor * 0.08;
+        vec3 dayCol = vColor * uSunColor * (1.04 + 0.16 * max(ndotl, 0.0));
+        vec3 col = mix(nightCol, dayCol, dayFactor);
+        col += mix(uAtmoColor, uSunColor, 0.42) * twilight * 0.48;
+
+        float alpha = vAlpha * mix(0.08, 1.0, clamp(dayFactor + twilight * 0.72, 0.0, 1.0));
+        gl_FragColor = vec4(col, alpha);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    fog: false,
+  });
+}
+
+function createRingBandMaterial(params: {
+  sunPos: THREE.Vector3;
+  sunColor: THREE.Color;
+  planetPos: THREE.Vector3;
+  planetRadius: number;
+  isGasGiant: boolean;
+  opacity: number;
+}): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uSunPos: { value: params.sunPos.clone() },
+      uSunColor: { value: params.sunColor.clone() },
+      uPlanetPos: { value: params.planetPos.clone() },
+      uPlanetRadius: { value: params.planetRadius },
+      uPlanetInvY: { value: params.isGasGiant ? 1 / 0.91 : 1 },
+      uOpacity: { value: params.opacity },
+    },
+    vertexShader: /* glsl */ `
+      attribute vec3 color;
+
+      varying vec3 vColor;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vColor = color;
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSunPos;
+      uniform vec3 uSunColor;
+      uniform vec3 uPlanetPos;
+      uniform float uPlanetRadius;
+      uniform float uPlanetInvY;
+      uniform float uOpacity;
+
+      varying vec3 vColor;
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+
+      void main() {
+        vec3 N = normalize(vWorldNormal);
+        vec3 L = normalize(uSunPos - vWorldPos);
+
+        vec3 rel = vWorldPos - uPlanetPos;
+        vec3 relNorm = vec3(rel.x, rel.y * uPlanetInvY, rel.z);
+        vec3 lNorm = normalize(vec3(L.x, L.y * uPlanetInvY, L.z));
+        float proj = dot(relNorm, lNorm);
+
+        float planetLight = 1.0;
+        if (proj < 0.0) {
+          float perpSq = max(0.0, dot(relNorm, relNorm) - proj * proj);
+          planetLight = smoothstep(uPlanetRadius * 0.94, uPlanetRadius * 1.09, sqrt(perpSq));
+        }
+
+        float scatter = 0.78 + 0.24 * abs(dot(N, L));
+        vec3 nightRing = vColor * 0.085;
+        vec3 dayRing = vColor * uSunColor * scatter;
+        vec3 col = mix(nightRing, dayRing, planetLight);
+
+        gl_FragColor = vec4(col, uOpacity);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    side: THREE.DoubleSide,
+    transparent: true,
+    depthWrite: true,
+    fog: false,
+  });
+}
+
+function createCloudPatchGeometry(spec: PlanetSpec): {
+  geo: THREE.BufferGeometry;
+  triCount: number;
+} | null {
+  if (spec.archetype !== 'terrestrial' && spec.archetype !== 'gas_giant') {
+    return null;
+  }
+
+  const baseGeo = new THREE.IcosahedronGeometry(spec.radius * 1.022, 3);
+  const srcGeo = baseGeo.index ? baseGeo.toNonIndexed() : baseGeo;
+  if (srcGeo !== baseGeo) baseGeo.dispose();
+
+  const srcPos = srcGeo.attributes.position as THREE.BufferAttribute;
+  const totalTris = Math.floor(srcPos.count / 3);
+  const s = spec.seed * 0.271;
+
+  const va = new THREE.Vector3();
+  const vb = new THREE.Vector3();
+  const vc = new THREE.Vector3();
+  const center = new THREE.Vector3();
+
+  const baseCloudColor =
+    spec.archetype === 'terrestrial'
+      ? new THREE.Color(0xf1f5f9).lerp(new THREE.Color(spec.atmosphereColorHex), 0.16)
+      : new THREE.Color(spec.accentColorHex).lerp(new THREE.Color(0xf8fafc), 0.35);
+  const secondaryTint = new THREE.Color(spec.atmosphereColorHex).lerp(
+    new THREE.Color(0xf8fafc),
+    0.45
+  );
+
+  const accepted: number[] = [];
+  const weights: number[] = [];
+  const tints: number[] = [];
+
+  for (let t = 0; t < totalTris; t++) {
+    const i = t * 3;
+    va.fromBufferAttribute(srcPos, i);
+    vb.fromBufferAttribute(srcPos, i + 1);
+    vc.fromBufferAttribute(srcPos, i + 2);
+    center.copy(va).add(vb).add(vc).multiplyScalar(1 / 3).normalize();
+
+    let signal: number;
+    let threshold: number;
+    if (spec.archetype === 'terrestrial') {
+      const n1 =
+        Math.sin(center.x * 3.4 + s) * Math.cos(center.y * 2.9 - s * 0.7) +
+        0.55 * Math.cos(center.z * 5.3 + center.y * 3.8 + s * 1.2) +
+        0.35 * Math.sin((center.x - center.z) * 7.1 - s);
+      signal = n1;
+      threshold = 0.36;
+    } else {
+      const jet = Math.sin(
+        center.y * 14.5 + s * 0.8 + Math.sin(center.x * 3.2 - center.z * 2.8) * 0.9
+      );
+      const cell = Math.cos(center.x * 5.2 + center.z * 4.7 - s * 1.3);
+      signal = jet * 0.65 + cell * 0.45;
+      threshold = 0.43;
+    }
+
+    if (signal > threshold) {
+      accepted.push(t);
+      const strength = Math.min(1, (signal - threshold) / 0.85);
+      weights.push(
+        spec.archetype === 'terrestrial' ? 0.22 + strength * 0.2 : 0.16 + strength * 0.17
+      );
+      tints.push(0.5 + 0.5 * Math.sin(center.y * 5.0 + s + t * 0.17));
+    }
+  }
+
+  if (accepted.length === 0) {
+    srcGeo.dispose();
+    return null;
+  }
+
+  // Deterministic Fisher-Yates shuffle of triangle indices so setDrawRange trims patches evenly
+  const rand = createSeededRand(spec.seed + 409);
+  for (let i = accepted.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    const tmpA = accepted[i];
+    accepted[i] = accepted[j];
+    accepted[j] = tmpA;
+
+    const tmpW = weights[i];
+    weights[i] = weights[j];
+    weights[j] = tmpW;
+
+    const tmpT = tints[i];
+    tints[i] = tints[j];
+    tints[j] = tmpT;
+  }
+
+  const triCount = accepted.length;
+  const positions = new Float32Array(triCount * 9);
+  const colors = new Float32Array(triCount * 9);
+  const alphas = new Float32Array(triCount * 3);
+  const tmpCol = new THREE.Color();
+
+  for (let k = 0; k < triCount; k++) {
+    const srcTri = accepted[k];
+    const srcIdx = srcTri * 3;
+    const dstIdx = k * 3;
+    tmpCol.copy(baseCloudColor).lerp(secondaryTint, tints[k] * 0.45);
+    const alpha = weights[k];
+
+    for (let v = 0; v < 3; v++) {
+      const sv = srcIdx + v;
+      const dv = dstIdx + v;
+      positions[dv * 3] = srcPos.getX(sv);
+      positions[dv * 3 + 1] = srcPos.getY(sv);
+      positions[dv * 3 + 2] = srcPos.getZ(sv);
+
+      colors[dv * 3] = tmpCol.r;
+      colors[dv * 3 + 1] = tmpCol.g;
+      colors[dv * 3 + 2] = tmpCol.b;
+
+      alphas[dv] = alpha;
+    }
+  }
+
+  srcGeo.dispose();
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('aAlpha', new THREE.BufferAttribute(alphas, 1));
+  geo.computeVertexNormals();
+  geo.computeBoundingSphere();
+
+  return { geo, triCount };
+}
+
+function createPlanetMesh(
+  spec: PlanetSpec,
+  sunPos: THREE.Vector3,
+  sunColor: THREE.Color
+): {
   group: THREE.Group;
   bodyMesh: THREE.Mesh;
+  bodyMat: THREE.ShaderMaterial;
+  baseRimStrength: number;
+  cloudMesh: THREE.Mesh | null;
+  cloudGeo: THREE.BufferGeometry | null;
+  cloudTriCount: number;
+  cloudMat: THREE.ShaderMaterial | null;
+  atmoMesh: THREE.Mesh;
+  atmoMat: THREE.ShaderMaterial;
+  baseHaloStrength: number;
+  ringGroup: THREE.Group | null;
+  ringBandMeshes: THREE.Mesh[];
+  ringMats: THREE.ShaderMaterial[];
   disposables: Array<{ dispose: () => void }>;
 } {
   const disposables: Array<{ dispose: () => void }> = [];
@@ -49,7 +531,7 @@ function createPlanetMesh(spec: PlanetSpec): {
 
   const detail = 3;
   const geo = new THREE.IcosahedronGeometry(spec.radius, detail);
-  // Convert to non-indexed so every triangle gets crisp flat-shaded per-facet colors!
+  // Convert to non-indexed so every triangle gets crisp flat-shaded per-facet colors
   const flatGeo = geo.index ? geo.toNonIndexed() : geo;
   if (flatGeo !== geo) geo.dispose();
 
@@ -142,22 +624,39 @@ function createPlanetMesh(spec: PlanetSpec): {
   flatGeo.computeVertexNormals();
   flatGeo.computeBoundingSphere();
 
-  const mat = new THREE.MeshStandardMaterial({
-    vertexColors: true,
-    flatShading: true,
-    roughness: spec.archetype === 'gas_giant' ? 0.72 : 0.84,
-    metalness: 0.08,
-    fog: false,
+  const isGasGiant = spec.archetype === 'gas_giant';
+  const baseRimStrength =
+    spec.archetype === 'terrestrial'
+      ? 0.46
+      : spec.archetype === 'gas_giant'
+        ? 0.36
+        : spec.archetype === 'volcanic'
+          ? 0.22
+          : 0.16;
+  const twilightStrength =
+    spec.archetype === 'terrestrial'
+      ? 0.32
+      : spec.archetype === 'gas_giant'
+        ? 0.26
+        : 0.14;
+
+  const bodyMat = createPlanetSurfaceMaterial({
+    sunPos,
+    sunColor,
+    atmoColorHex: spec.atmosphereColorHex,
+    isGasGiant,
+    rimStrength: baseRimStrength,
+    twilightStrength,
+    isVolcanic: spec.archetype === 'volcanic',
   });
 
-  const bodyMesh = new THREE.Mesh(flatGeo, mat);
-  if (spec.archetype === 'gas_giant') {
+  const bodyMesh = new THREE.Mesh(flatGeo, bodyMat);
+  if (isGasGiant) {
     bodyMesh.scale.set(1, 0.91, 1);
   }
-  bodyMesh.receiveShadow = true;
-  attachFacetOutlines(bodyMesh, 0x050811, 24, 0.16);
+  const bodyOutlines = attachFacetOutlines(bodyMesh, 0x050811, 24, 0.16);
   group.add(bodyMesh);
-  disposables.push(flatGeo, mat);
+  disposables.push(flatGeo, bodyMat, bodyOutlines.geometry);
 
   // Glowing molten core underneath volcanic rifts
   if (spec.archetype === 'volcanic') {
@@ -171,59 +670,160 @@ function createPlanetMesh(spec: PlanetSpec): {
     disposables.push(magmaGeo, magmaMat);
   }
 
-  // Subtle atmospheric rim halo shell
+  // Sparse translucent low-poly cloud patches for terrestrial & gas_giant worlds
+  let cloudMesh: THREE.Mesh | null = null;
+  let cloudGeo: THREE.BufferGeometry | null = null;
+  let cloudTriCount = 0;
+  let cloudMat: THREE.ShaderMaterial | null = null;
+  const cloudBuilt = createCloudPatchGeometry(spec);
+  if (cloudBuilt) {
+    cloudGeo = cloudBuilt.geo;
+    cloudTriCount = cloudBuilt.triCount;
+    cloudMat = createCloudLayerMaterial({
+      sunPos,
+      sunColor,
+      atmoColorHex: spec.atmosphereColorHex,
+      isGasGiant,
+      twilightStrength: twilightStrength * 1.15,
+    });
+    cloudMesh = new THREE.Mesh(cloudGeo, cloudMat);
+    if (isGasGiant) {
+      cloudMesh.scale.set(1, 0.91, 1);
+    }
+    cloudMesh.renderOrder = 2;
+    group.add(cloudMesh);
+    disposables.push(cloudGeo, cloudMat);
+  }
+
+  // Sun-facing atmospheric rim halo shell
   const atmoGeo = new THREE.IcosahedronGeometry(spec.radius * 1.055, 2);
-  const atmoMat = new THREE.MeshBasicMaterial({
-    color: spec.atmosphereColorHex,
-    transparent: true,
-    opacity: spec.archetype === 'terrestrial' ? 0.16 : 0.11,
-    side: THREE.BackSide,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    fog: false,
+  const baseHaloStrength =
+    spec.archetype === 'terrestrial'
+      ? 0.24
+      : spec.archetype === 'gas_giant'
+        ? 0.18
+        : 0.1;
+  const atmoMat = createAtmosphereHaloMaterial({
+    sunPos,
+    sunColor,
+    atmoColorHex: spec.atmosphereColorHex,
+    isGasGiant,
+    haloStrength: baseHaloStrength,
   });
   const atmoMesh = new THREE.Mesh(atmoGeo, atmoMat);
-  if (spec.archetype === 'gas_giant') {
+  if (isGasGiant) {
     atmoMesh.scale.set(1, 0.91, 1);
   }
+  atmoMesh.renderOrder = 1;
   group.add(atmoMesh);
   disposables.push(atmoGeo, atmoMat);
 
-  // Flat-shaded concentric ring meshes for ringed gas giants
+  // Flat-shaded concentric ring meshes for ringed gas giants with sector variation + shadow + differential drift
+  let ringGroup: THREE.Group | null = null;
+  const ringBandMeshes: THREE.Mesh[] = [];
+  const ringMats: THREE.ShaderMaterial[] = [];
+
   if (spec.hasRings) {
-    const ringGroup = new THREE.Group();
+    ringGroup = new THREE.Group();
     ringGroup.rotation.x = Math.PI / 2 + spec.ringTiltX;
     ringGroup.rotation.z = spec.ringTiltZ;
 
+    const planetPosVec = new THREE.Vector3(spec.position.x, spec.position.y, spec.position.z);
     const span = spec.ringOuterRadius - spec.ringInnerRadius;
     const bands = [
-      { inner: spec.ringInnerRadius, outer: spec.ringInnerRadius + span * 0.34, color: spec.ringColorB, opacity: 0.78 },
-      { inner: spec.ringInnerRadius + span * 0.4, outer: spec.ringInnerRadius + span * 0.78, color: spec.ringColorA, opacity: 0.86 },
-      { inner: spec.ringInnerRadius + span * 0.84, outer: spec.ringOuterRadius, color: spec.ringColorB, opacity: 0.56 },
+      {
+        inner: spec.ringInnerRadius,
+        outer: spec.ringInnerRadius + span * 0.34,
+        color: spec.ringColorB,
+        opacity: 0.78,
+      },
+      {
+        inner: spec.ringInnerRadius + span * 0.4,
+        outer: spec.ringInnerRadius + span * 0.78,
+        color: spec.ringColorA,
+        opacity: 0.86,
+      },
+      {
+        inner: spec.ringInnerRadius + span * 0.84,
+        outer: spec.ringOuterRadius,
+        color: spec.ringColorB,
+        opacity: 0.56,
+      },
     ];
 
-    for (const band of bands) {
-      const rGeo = new THREE.RingGeometry(band.inner, band.outer, 28, 1);
-      const rMat = new THREE.MeshStandardMaterial({
-        color: band.color,
-        flatShading: true,
-        roughness: 0.78,
-        metalness: 0.15,
-        side: THREE.DoubleSide,
-        transparent: true,
+    const thetaSegments = 36;
+    const bandBaseColor = new THREE.Color();
+    const sectorColor = new THREE.Color();
+
+    for (let bIdx = 0; bIdx < bands.length; bIdx++) {
+      const band = bands[bIdx];
+      const indexedRing = new THREE.RingGeometry(band.inner, band.outer, thetaSegments, 1);
+      const flatRing = indexedRing.index ? indexedRing.toNonIndexed() : indexedRing;
+      if (flatRing !== indexedRing) indexedRing.dispose();
+
+      const rPos = flatRing.attributes.position as THREE.BufferAttribute;
+      const rVertCount = rPos.count;
+      const rColors = new Float32Array(rVertCount * 3);
+      bandBaseColor.setHex(band.color);
+
+      // Each sector of a single-phi-segment RingGeometry is 2 triangles = 6 vertices.
+      // Giving each angular sector a subtle deterministic shade makes ring drift clearly readable.
+      for (let i = 0; i < rVertCount; i += 6) {
+        const sectorIdx = Math.floor(i / 6);
+        const angle = (sectorIdx / thetaSegments) * Math.PI * 2;
+        const clump =
+          0.95 +
+          0.14 * Math.sin(angle * 3 + spec.seed * 0.37 + bIdx * 1.9) +
+          0.08 * Math.cos(angle * 7 - spec.seed * 0.61 + bIdx * 2.7);
+        sectorColor.copy(bandBaseColor).multiplyScalar(Math.max(0.74, Math.min(1.2, clump)));
+        for (let v = 0; v < 6 && i + v < rVertCount; v++) {
+          rColors[(i + v) * 3] = sectorColor.r;
+          rColors[(i + v) * 3 + 1] = sectorColor.g;
+          rColors[(i + v) * 3 + 2] = sectorColor.b;
+        }
+      }
+
+      flatRing.setAttribute('color', new THREE.BufferAttribute(rColors, 3));
+      flatRing.computeVertexNormals();
+      flatRing.computeBoundingSphere();
+
+      const rMat = createRingBandMaterial({
+        sunPos,
+        sunColor,
+        planetPos: planetPosVec,
+        planetRadius: spec.radius,
+        isGasGiant,
         opacity: band.opacity,
-        fog: false,
       });
-      const rMesh = new THREE.Mesh(rGeo, rMat);
-      attachFacetOutlines(rMesh, 0x050811, 20, 0.42);
+
+      const rMesh = new THREE.Mesh(flatRing, rMat);
+      const ringOutlines = attachFacetOutlines(rMesh, 0x050811, 20, 0.42);
       ringGroup.add(rMesh);
-      disposables.push(rGeo, rMat);
+      ringBandMeshes.push(rMesh);
+      ringMats.push(rMat);
+      disposables.push(flatRing, rMat, ringOutlines.geometry);
     }
 
     group.add(ringGroup);
   }
 
-  return { group, bodyMesh, disposables };
+  return {
+    group,
+    bodyMesh,
+    bodyMat,
+    baseRimStrength,
+    cloudMesh,
+    cloudGeo,
+    cloudTriCount,
+    cloudMat,
+    atmoMesh,
+    atmoMat,
+    baseHaloStrength,
+    ringGroup,
+    ringBandMeshes,
+    ringMats,
+    disposables,
+  };
 }
 
 export class PlanetSystem {
@@ -238,12 +838,73 @@ export class PlanetSystem {
   private disposables: Array<{ dispose: () => void }> = [];
   private elapsed = 0;
 
-  constructor(layout: SystemLayoutPlan) {
+  private readonly sunPos = new THREE.Vector3(0, 0, 0);
+  private readonly sunColor = new THREE.Color(0xffe7c2);
+  private visualQuality: VisualQuality = 'high';
+  private planetQualityCfg: PlanetVisualQualityConfig = getPlanetVisualQualityConfig('high');
+
+  constructor(
+    layout: SystemLayoutPlan,
+    sunLightHex = 0xffe7c2,
+    initialQuality: VisualQuality = 'high'
+  ) {
     this.distantCueTex = createDistantCueTexture();
-    this.reset(layout);
+    this.visualQuality = initialQuality;
+    this.planetQualityCfg = getPlanetVisualQualityConfig(initialQuality);
+    this.reset(layout, sunLightHex);
   }
 
-  public reset(layout: SystemLayoutPlan): void {
+  public setVisualQuality(quality: VisualQuality): void {
+    this.visualQuality = quality;
+    this.planetQualityCfg = getPlanetVisualQualityConfig(quality);
+    this.applyQualityToPlanets();
+  }
+
+  public setSunColor(sunLightHex: number): void {
+    this.sunColor.setHex(sunLightHex);
+    for (const p of this.planets) {
+      (p.bodyMat.uniforms.uSunColor.value as THREE.Color).copy(this.sunColor);
+      (p.atmoMat.uniforms.uSunColor.value as THREE.Color).copy(this.sunColor);
+      if (p.cloudMat) {
+        (p.cloudMat.uniforms.uSunColor.value as THREE.Color).copy(this.sunColor);
+      }
+      for (const rMat of p.ringMats) {
+        (rMat.uniforms.uSunColor.value as THREE.Color).copy(this.sunColor);
+      }
+      if (p.moonMat) {
+        (p.moonMat.uniforms.uSunColor.value as THREE.Color).copy(this.sunColor);
+      }
+    }
+  }
+
+  private applyQualityToPlanets(): void {
+    const cfg = this.planetQualityCfg;
+    for (const p of this.planets) {
+      const rates = computePlanetRotationRates(p.spec.archetype, cfg.cloudDensityScale);
+      p.spinSpeed = rates.surfaceSpinRadPerSec;
+      p.cloudSpinSpeed = rates.cloudSpinRadPerSec;
+
+      p.bodyMat.uniforms.uRimStrength.value = p.baseRimStrength * cfg.rimGlowScale;
+      p.atmoMat.uniforms.uHaloStrength.value = p.baseHaloStrength * cfg.rimGlowScale;
+
+      if (p.cloudMesh && p.cloudGeo) {
+        if (!cfg.cloudsEnabled || cfg.cloudDensityScale <= 0) {
+          p.cloudMesh.visible = false;
+        } else {
+          const activeTris = Math.max(1, Math.floor(p.cloudTriCount * cfg.cloudDensityScale));
+          p.cloudGeo.setDrawRange(0, activeTris * 3);
+          p.cloudMesh.visible = true;
+        }
+      }
+    }
+  }
+
+  public reset(layout: SystemLayoutPlan, sunLightHex?: number): void {
+    if (typeof sunLightHex === 'number') {
+      this.sunColor.setHex(sunLightHex);
+    }
+    this.sunPos.set(layout.sunPosition.x, layout.sunPosition.y, layout.sunPosition.z);
+
     // Clean up previous meshes & geometries/materials
     for (const p of this.planets) {
       this.group.remove(p.group);
@@ -264,27 +925,54 @@ export class PlanetSystem {
     this.beaconStrobeMat = null;
     this.beaconRingMat = null;
 
-    // 1. Build 1..3 procedural low-poly planets (+ moons & rings)
+    // 1. Build 1..3 procedural low-poly planets (+ moons, clouds, rings)
     for (const spec of layout.planets) {
-      const built = createPlanetMesh(spec);
+      const built = createPlanetMesh(spec, this.sunPos, this.sunColor);
       let moonPivot: THREE.Group | null = null;
       let moonMesh: THREE.Mesh | null = null;
+      let moonMat: THREE.ShaderMaterial | null = null;
 
       if (spec.hasMoon) {
         moonPivot = new THREE.Group();
         moonPivot.rotation.z = 0.22;
-        const mGeo = new THREE.IcosahedronGeometry(spec.moonRadius, 2);
-        const mMat = createFlatMaterial(spec.moonColorHex, {
-          roughness: 0.9,
-          metalness: 0.1,
+        const baseMoonGeo = new THREE.IcosahedronGeometry(spec.moonRadius, 2);
+        const flatMoonGeo = baseMoonGeo.index ? baseMoonGeo.toNonIndexed() : baseMoonGeo;
+        if (flatMoonGeo !== baseMoonGeo) baseMoonGeo.dispose();
+
+        const mPos = flatMoonGeo.attributes.position as THREE.BufferAttribute;
+        const mVertCount = mPos.count;
+        const mColors = new Float32Array(mVertCount * 3);
+        const moonBase = new THREE.Color(spec.moonColorHex);
+        const moonFacet = new THREE.Color();
+        const mRand = createSeededRand(spec.seed + 911);
+
+        for (let i = 0; i < mVertCount; i += 3) {
+          const shade = 0.88 + mRand() * 0.22;
+          moonFacet.copy(moonBase).multiplyScalar(shade);
+          for (let v = 0; v < 3; v++) {
+            mColors[(i + v) * 3] = moonFacet.r;
+            mColors[(i + v) * 3 + 1] = moonFacet.g;
+            mColors[(i + v) * 3 + 2] = moonFacet.b;
+          }
+        }
+        flatMoonGeo.setAttribute('color', new THREE.BufferAttribute(mColors, 3));
+        flatMoonGeo.computeVertexNormals();
+        flatMoonGeo.computeBoundingSphere();
+
+        moonMat = createPlanetSurfaceMaterial({
+          sunPos: this.sunPos,
+          sunColor: this.sunColor,
+          atmoColorHex: spec.moonColorHex,
+          isGasGiant: false,
+          rimStrength: 0.05,
+          twilightStrength: 0.08,
         });
-        mMat.fog = false;
-        moonMesh = new THREE.Mesh(mGeo, mMat);
+        moonMesh = new THREE.Mesh(flatMoonGeo, moonMat);
         moonMesh.position.set(spec.moonOrbitRadius, 120, 0);
-        attachFacetOutlines(moonMesh, 0x050811, 18, 0.4);
+        const moonOutlines = attachFacetOutlines(moonMesh, 0x050811, 18, 0.4);
         moonPivot.add(moonMesh);
         built.group.add(moonPivot);
-        this.disposables.push(mGeo, mMat);
+        this.disposables.push(flatMoonGeo, moonMat, moonOutlines.geometry);
       }
 
       const cueColor = new THREE.Color(spec.atmosphereColorHex).lerp(
@@ -312,13 +1000,29 @@ export class PlanetSystem {
         spec,
         group: built.group,
         bodyMesh: built.bodyMesh,
+        bodyMat: built.bodyMat,
+        baseRimStrength: built.baseRimStrength,
+        cloudMesh: built.cloudMesh,
+        cloudGeo: built.cloudGeo,
+        cloudTriCount: built.cloudTriCount,
+        cloudMat: built.cloudMat,
+        atmoMesh: built.atmoMesh,
+        atmoMat: built.atmoMat,
+        baseHaloStrength: built.baseHaloStrength,
+        ringGroup: built.ringGroup,
+        ringBandMeshes: built.ringBandMeshes,
+        ringMats: built.ringMats,
         cueSprite,
         cueMat,
         moonPivot,
         moonMesh,
+        moonMat,
         spinSpeed: spec.archetype === 'gas_giant' ? 0.018 : 0.011,
+        cloudSpinSpeed: 0,
       });
     }
+
+    this.applyQualityToPlanets();
 
     // 2. Build Blinking Nav Beacon Buoy near the Station approach corridor
     this.buildNavBeacon(layout.navBeaconPosition);
@@ -334,7 +1038,7 @@ export class PlanetSystem {
     const hullGeo = new THREE.CylinderGeometry(5.5, 5.5, 16, 8);
     const hullMat = createFlatMaterial(0x334155, { roughness: 0.5, metalness: 0.65 });
     const hull = new THREE.Mesh(hullGeo, hullMat);
-    attachFacetOutlines(hull, 0x050811, 15, 0.85);
+    const hullOutlines = attachFacetOutlines(hull, 0x050811, 15, 0.85);
     beacon.add(hull);
 
     const collarGeo = new THREE.TorusGeometry(8.5, 1.3, 6, 8);
@@ -354,7 +1058,8 @@ export class PlanetSystem {
     for (let i = 0; i < 2; i++) {
       const fin = new THREE.Mesh(finGeo, finMat);
       fin.rotation.y = (i * Math.PI) / 2;
-      attachFacetOutlines(fin, 0x050811, 15, 0.8);
+      const finOutlines = attachFacetOutlines(fin, 0x050811, 15, 0.8);
+      this.disposables.push(finOutlines.geometry);
       beacon.add(fin);
     }
 
@@ -378,6 +1083,7 @@ export class PlanetSystem {
     this.disposables.push(
       hullGeo,
       hullMat,
+      hullOutlines.geometry,
       collarGeo,
       this.beaconRingMat,
       finGeo,
@@ -430,23 +1136,26 @@ export class PlanetSystem {
       });
 
       const body = new THREE.Mesh(bodyGeo, hullMat);
-      attachFacetOutlines(body, 0x050811, 15, 0.8);
+      const bodyOutlines = attachFacetOutlines(body, 0x050811, 15, 0.8);
       shuttle.add(body);
 
       const prow = new THREE.Mesh(prowGeo, accentMat);
       prow.position.z = -12.5;
-      attachFacetOutlines(prow, 0x050811, 15, 0.8);
+      const prowOutlines = attachFacetOutlines(prow, 0x050811, 15, 0.8);
       shuttle.add(prow);
 
       const wing = new THREE.Mesh(wingGeo, accentMat);
       wing.position.set(0, -0.5, 2.5);
-      attachFacetOutlines(wing, 0x050811, 15, 0.8);
+      const wingOutlines = attachFacetOutlines(wing, 0x050811, 15, 0.8);
       shuttle.add(wing);
+
+      this.disposables.push(bodyOutlines.geometry, prowOutlines.geometry, wingOutlines.geometry);
 
       [-7.6, 7.6].forEach((px) => {
         const pod = new THREE.Mesh(podGeo, hullMat);
         pod.position.set(px, -0.4, 3.5);
-        attachFacetOutlines(pod, 0x050811, 15, 0.75);
+        const podOutlines = attachFacetOutlines(pod, 0x050811, 15, 0.75);
+        this.disposables.push(podOutlines.geometry);
         shuttle.add(pod);
 
         const trail = new THREE.Mesh(trailGeo, trailMat);
@@ -492,9 +1201,29 @@ export class PlanetSystem {
 
   public update(dt: number, cameraPos?: THREE.Vector3): void {
     this.elapsed += dt;
+    const cfg = this.planetQualityCfg;
 
     for (const p of this.planets) {
       p.bodyMesh.rotation.y += p.spinSpeed * dt;
+      if (p.cloudMesh && p.cloudMesh.visible) {
+        p.cloudMesh.rotation.y += p.cloudSpinSpeed * dt;
+      }
+      if (p.ringGroup && p.ringBandMeshes.length >= 3) {
+        computeRingWobbleAndDrift(
+          p.spec.ringTiltX,
+          p.spec.ringTiltZ,
+          this.elapsed,
+          p.spec.seed,
+          cfg.ringWobbleScale,
+          cfg.ringDriftScale,
+          _ringOut
+        );
+        p.ringGroup.rotation.x = Math.PI / 2 + _ringOut.tiltX;
+        p.ringGroup.rotation.z = _ringOut.tiltZ;
+        p.ringBandMeshes[0].rotation.z = _ringOut.bandAngles[0];
+        p.ringBandMeshes[1].rotation.z = _ringOut.bandAngles[1];
+        p.ringBandMeshes[2].rotation.z = _ringOut.bandAngles[2];
+      }
       if (p.moonPivot && p.moonMesh) {
         p.moonPivot.rotation.y += p.spec.moonOrbitSpeed * dt;
         p.moonMesh.rotation.y += 0.05 * dt;

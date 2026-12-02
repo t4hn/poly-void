@@ -1,6 +1,7 @@
 import { deriveSystemSecurityLevel } from './combat';
 import { assignRegionalFactionAndStation } from './factions';
 import { assignSystemPhenomena } from './phenomena';
+import { deriveStarProfile } from './starCatalog';
 import type { EconomyType, StarSystem } from './types';
 
 export const MAX_JUMP_RANGE_LY = 7.0;
@@ -370,26 +371,11 @@ export function generateGalaxySector(seed = 1984): StarSystem[] {
 
     const phenomena = assignSystemPhenomena(i, economy, seed);
 
-    let sun =
-      i === 0
-        ? SUN_PALETTES[0]
-        : SUN_PALETTES[Math.floor(rand() * SUN_PALETTES.length)];
+    // Preserve the exact main galaxy PRNG call count so system coordinates, economies, and factions never shift
+    const _legacySunRoll = i === 0 ? 0 : Math.floor(rand() * SUN_PALETTES.length);
+    void _legacySunRoll;
 
-    if (phenomena.stellarClass === 'black_hole') {
-      sun = {
-        core: 0x05030a,
-        corona: 0xf59e0b,
-        light: 0xc4b5fd,
-        css: '#a855f7',
-      };
-    } else if (phenomena.stellarClass === 'pulsar') {
-      sun = {
-        core: 0xf0f9ff,
-        corona: 0x38bdf8,
-        light: 0xbae6fd,
-        css: '#38bdf8',
-      };
-    }
+    const starProfile = deriveStarProfile(i, phenomena.stellarClass, seed);
 
     const clampedTech = Math.min(12, Math.max(1, techLevel));
     const securityLevel = deriveSystemSecurityLevel(economy, clampedTech);
@@ -416,10 +402,12 @@ export function generateGalaxySector(seed = 1984): StarSystem[] {
       name: sysName,
       x: roundedX,
       y: roundedY,
-      sunColorHex: sun.core,
-      sunCoronaHex: sun.corona,
-      sunLightHex: sun.light,
-      sunCssColor: sun.css,
+      sunColorHex: starProfile.primary.coreColorHex,
+      sunCoronaHex: starProfile.primary.coronaColorHex,
+      sunLightHex: starProfile.primary.lightColorHex,
+      sunCssColor: starProfile.primary.cssColor,
+      starType: starProfile.starType,
+      binaryCompanion: starProfile.binaryCompanion,
       techLevel: clampedTech,
       economy,
       securityLevel,

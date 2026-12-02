@@ -57,6 +57,11 @@ import {
 } from './ShipComputer';
 import { type FlightInputState, ShipController } from './ShipController';
 import { SpaceOddityManager } from './SpaceOddityManager';
+import {
+  computeStarSkyVoidHex,
+  formatStarTypeLabel,
+  resolveSystemStarProfile,
+} from './starCatalog';
 import { Station } from './Station';
 import {
   generateRandomHyperspaceArrival,
@@ -299,7 +304,11 @@ export class SpaceSimEngine {
     );
     this.scene.add(this.station.group);
 
-    this.planetSystem = new PlanetSystem(this.systemLayout);
+    this.planetSystem = new PlanetSystem(
+      this.systemLayout,
+      initialSystem.sunLightHex,
+      this.isSoftwareGl ? 'low' : this.visualQuality
+    );
     this.scene.add(this.planetSystem.group);
 
     this.ship = new ShipController(this.scene);
@@ -363,7 +372,7 @@ export class SpaceSimEngine {
     this.station.group.lookAt(stPos.x + facing.x, stPos.y + facing.y, stPos.z + facing.z);
     this.station.group.updateMatrixWorld(true);
 
-    this.planetSystem.reset(this.systemLayout);
+    this.planetSystem.reset(this.systemLayout, system.sunLightHex);
     this.asteroids.reset(this.systemLayout.asteroidClusters, system.index, system.economy);
     this.oddities.reset(this.systemLayout.anomaly);
     if (this.oddities.derelictSalvagePending) {
@@ -388,11 +397,24 @@ export class SpaceSimEngine {
     this.spawnedBountyContractIds.clear();
     this.gravityPullPct = 0;
     this.gravityWarningCooldown = 0;
+    const starProfile = resolveSystemStarProfile(system);
+    const skyVoidHex = computeStarSkyVoidHex(
+      starProfile.starType,
+      starProfile.binaryCompanion?.starType ?? null
+    );
+    if (this.scene.background instanceof THREE.Color) {
+      this.scene.background.setHex(skyVoidHex);
+    }
+    if (this.scene.fog) {
+      this.scene.fog.color.setHex(skyVoidHex);
+    }
     this.particles.setSunAppearance(
       system.sunColorHex,
       system.sunCoronaHex,
       system.sunLightHex,
-      system.stellarClass
+      system.stellarClass,
+      starProfile.starType,
+      starProfile.binaryCompanion
     );
     this.particles.setSystemBackdrop(system);
     this.particles.updateSunLightFocus(this.station.group.position);
@@ -484,12 +506,26 @@ export class SpaceSimEngine {
         meta.system.stationArchetype,
         meta.system.stationName
       );
+      const starProfile = resolveSystemStarProfile(meta.system);
+      const skyVoidHex = computeStarSkyVoidHex(
+        starProfile.starType,
+        starProfile.binaryCompanion?.starType ?? null
+      );
+      if (this.scene.background instanceof THREE.Color) {
+        this.scene.background.setHex(skyVoidHex);
+      }
+      if (this.scene.fog) {
+        this.scene.fog.color.setHex(skyVoidHex);
+      }
       this.particles.setSunAppearance(
         meta.system.sunColorHex,
         meta.system.sunCoronaHex,
         meta.system.sunLightHex,
-        meta.system.stellarClass
+        meta.system.stellarClass,
+        starProfile.starType,
+        starProfile.binaryCompanion
       );
+      this.planetSystem.setSunColor(meta.system.sunLightHex);
       this.particles.setSystemBackdrop(meta.system);
     }
     this.emitHudSnapshot();
@@ -532,6 +568,7 @@ export class SpaceSimEngine {
   private applyVisualQualityInternal(quality: VisualQuality): void {
     this.visualQuality = quality;
     this.particles.setVisualQuality(quality);
+    this.planetSystem.setVisualQuality(quality);
     const prCap = getVisualQualityConfig(quality).pixelRatioCap;
     const targetPr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, prCap);
     this.renderer.setPixelRatio(targetPr);
@@ -771,6 +808,7 @@ export class SpaceSimEngine {
         pos: p.position,
       });
     }
+    const localStarLabel = formatStarTypeLabel(this.currentSystem);
     list.push({
       id: 'local-star',
       name:
@@ -784,9 +822,7 @@ export class SpaceSimEngine {
       subtitle:
         this.currentSystem.stellarClass === 'black_hole'
           ? 'Black Hole · Gravity Hazard'
-          : this.currentSystem.stellarClass === 'pulsar'
-            ? 'Spinning Pulsar · Corona Scoop'
-            : 'Local Sun',
+          : `${localStarLabel} · Corona Scoop`,
       pos: this.systemLayout.sunPosition,
     });
     if (this.oddities.activePlan) {

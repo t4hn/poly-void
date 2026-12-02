@@ -26,11 +26,15 @@ import {
   BASE_CAMERA_FOV,
   DEBRIS_DAMAGE_TUNING,
   NEAR_DUST_TUNING,
+  PLANET_VISUAL_QUALITY_CONFIGS,
   STAR_LAYER_PARALLAX,
   VISUAL_QUALITY_CONFIGS,
   computeHighSpeedCameraEffects,
   computeLandmarkCueOpacityAndScale,
   computeNearDustParams,
+  computePlanetRotationRates,
+  computePlanetTerminatorResponse,
+  computeRingWobbleAndDrift,
   computeStarLayerOffset,
   computeSystemBackdropPalette,
   detectDefaultVisualQuality,
@@ -54,6 +58,14 @@ import {
   SECTOR_SYSTEM_COUNT,
   MAX_JUMP_RANGE_LY,
 } from './galaxy';
+import {
+  STAR_CATALOG,
+  computeBinaryCompanionPosition,
+  computeStarRadii,
+  computeStarSkyVoidHex,
+  deriveStarProfile,
+  formatStarTypeLabel,
+} from './starCatalog';
 import {
   createInitialTradingState,
   createStationMarket,
@@ -3204,6 +3216,247 @@ test('mid-distance debris vaporizes harmlessly in Cruise Drive and shatters safe
     assert.equal(safeCase.cameraTrauma, 0);
   }
 });
+
+test('planetary visual quality scales clouds cleanly while keeping lighting and ring drift across all tiers', () => {
+  const low = PLANET_VISUAL_QUALITY_CONFIGS.low;
+  const med = PLANET_VISUAL_QUALITY_CONFIGS.medium;
+  const high = PLANET_VISUAL_QUALITY_CONFIGS.high;
+
+  assert.equal(low.cloudsEnabled, false);
+  assert.equal(low.cloudDensityScale, 0);
+  assert.ok(low.ringDriftScale > 0 && low.ringWobbleScale > 0 && low.rimGlowScale > 0);
+
+  assert.equal(med.cloudsEnabled, true);
+  assert.equal(high.cloudsEnabled, true);
+  assert.ok(med.cloudDensityScale > 0 && med.cloudDensityScale < high.cloudDensityScale);
+});
+
+test('planet terminator lighting produces crisp day/night contrast, soft twilight peak, and sun-facing rim glow', () => {
+  const dayCenter = computePlanetTerminatorResponse(0.85, 0.9, 0.45, 0.3);
+  const terminatorEdge = computePlanetTerminatorResponse(0.03, 0.15, 0.45, 0.3);
+  const nightLimb = computePlanetTerminatorResponse(-0.65, 0.15, 0.45, 0.3);
+  const sunLimb = computePlanetTerminatorResponse(0.65, 0.15, 0.45, 0.3);
+
+  assert.equal(dayCenter.dayFactor, 1);
+  assert.equal(nightLimb.dayFactor, 0);
+  assert.ok(dayCenter.nightFloor > 0 && dayCenter.nightFloor < 0.12);
+
+  // Twilight glow peaks along the terminator line
+  assert.ok(
+    terminatorEdge.twilightFactor > dayCenter.twilightFactor &&
+      terminatorEdge.twilightFactor > nightLimb.twilightFactor
+  );
+
+  // Fresnel rim glow illuminates the sun-facing limb while staying off on the dark night limb
+  assert.ok(sunLimb.rimGlowFactor > 0.15);
+  assert.equal(nightLimb.rimGlowFactor, 0);
+});
+
+test('planet cloud layers and concentric rings animate with differential drift and gentle bounded tilt wobble', () => {
+  const terrestrialHigh = computePlanetRotationRates('terrestrial', 1);
+  const gasHigh = computePlanetRotationRates('gas_giant', 1);
+  const terrestrialLow = computePlanetRotationRates('terrestrial', 0);
+  const volcanic = computePlanetRotationRates('volcanic', 1);
+
+  assert.ok(terrestrialHigh.cloudSpinRadPerSec > terrestrialHigh.surfaceSpinRadPerSec);
+  assert.ok(gasHigh.cloudSpinRadPerSec > gasHigh.surfaceSpinRadPerSec);
+  assert.equal(terrestrialLow.cloudSpinRadPerSec, 0);
+  assert.equal(volcanic.cloudSpinRadPerSec, 0);
+
+  const ringT0 = computeRingWobbleAndDrift(0.38, 0.18, 0, 11, 1, 1);
+  const ringT1 = computeRingWobbleAndDrift(0.38, 0.18, 12.5, 11, 1, 1);
+
+  // Tilt wobble stays gentle and bounded around base tilts
+  assert.ok(Math.abs(ringT1.tiltX - 0.38) < 0.05);
+  assert.ok(Math.abs(ringT1.tiltZ - 0.18) < 0.05);
+
+  // Each concentric ring band drifts at a distinct rate (inner fastest, middle retrograde, outer slower)
+  const delta0 = ringT1.bandAngles[0] - ringT0.bandAngles[0];
+  const delta1 = ringT1.bandAngles[1] - ringT0.bandAngles[1];
+  const delta2 = ringT1.bandAngles[2] - ringT0.bandAngles[2];
+  assert.ok(delta0 > 0 && delta1 < 0 && delta2 > 0);
+  assert.ok(Math.abs(delta0) > Math.abs(delta1) && Math.abs(delta1) > Math.abs(delta2));
+});
+
+test('star types and binary companions derive deterministically without altering galaxy names, economies, or factions', () => {
+  const sectorA = generateGalaxySector(1984);
+  const sectorB = generateGalaxySector(1984);
+  assert.equal(sectorA.length, 64);
+
+  // Lave stays classic Yellow Star without companion
+  assert.equal(sectorA[0].name, 'Lave');
+  assert.equal(sectorA[0].starType, 'yellow_star');
+  assert.equal(sectorA[0].binaryCompanion ?? null, null);
+
+  // Every system gets an identical starType and binaryCompanion across repeated derivations
+  for (let i = 0; i < sectorA.length; i++) {
+    assert.equal(sectorA[i].starType, sectorB[i].starType);
+    assert.deepEqual(sectorA[i].binaryCompanion, sectorB[i].binaryCompanion);
+    const rederived = deriveStarProfile(i, sectorA[i].stellarClass, 1984);
+    assert.equal(sectorA[i].starType, rederived.starType);
+    assert.deepEqual(sectorA[i].binaryCompanion ?? null, rederived.binaryCompanion);
+  }
+
+  // Replicate exact pre-star-type mulberry32(1984) sequence to guarantee coordinates, economies, tech levels, and factions did not shift
+  let a = 1984 >>> 0;
+  const legacyRand = () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const legacyEconomies = [
+    'Rich Agricultural',
+    'Rich Industrial',
+    'High-Tech',
+    'Mining',
+    'Poor Agricultural',
+    'Poor Industrial',
+  ] as const;
+  const legacyPlaced: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i < 64; i++) {
+    let lx = 0;
+    let ly = 0;
+    if (i === 0) {
+      lx = 14.0;
+      ly = 11.0;
+    } else if (i <= 7) {
+      const ang = ((i - 1) / 7) * Math.PI * 2 + (legacyRand() - 0.5) * 0.35;
+      const dist = 2.6 + legacyRand() * 3.7;
+      lx = 14.0 + Math.cos(ang) * dist;
+      ly = 11.0 + Math.sin(ang) * dist;
+    } else {
+      let placed = false;
+      for (let attempt = 0; attempt < 25 && !placed; attempt++) {
+        const cx = 1.4 + legacyRand() * 25.2;
+        const cy = 1.4 + legacyRand() * 19.2;
+        if (!legacyPlaced.some((p) => Math.hypot(p.x - cx, p.y - cy) < 1.65) || attempt === 24) {
+          lx = cx;
+          ly = cy;
+          placed = true;
+        }
+      }
+    }
+    legacyPlaced.push({ x: Math.round(lx * 10) / 10, y: Math.round(ly * 10) / 10 });
+    const econ =
+      i === 0
+        ? 'Rich Agricultural'
+        : i === 1
+          ? 'Rich Industrial'
+          : i === 2
+            ? 'High-Tech'
+            : i === 3
+              ? 'Mining'
+              : legacyEconomies[Math.floor(legacyRand() * legacyEconomies.length)];
+    let tech = 2 + Math.floor(legacyRand() * 9);
+    if (econ === 'High-Tech') tech = 9 + Math.floor(legacyRand() * 4);
+    else if (econ === 'Rich Industrial') tech = 7 + Math.floor(legacyRand() * 4);
+    else if (econ === 'Poor Agricultural') tech = 1 + Math.floor(legacyRand() * 4);
+    if (i > 0) Math.floor(legacyRand() * 6);
+
+    assert.equal(sectorA[i].x, Math.round(lx * 10) / 10);
+    assert.equal(sectorA[i].y, Math.round(ly * 10) / 10);
+    assert.equal(sectorA[i].economy, econ);
+    assert.equal(sectorA[i].techLevel, Math.min(12, Math.max(1, tech)));
+  }
+  assert.equal(sectorA[1].name, 'Leesti');
+  assert.equal(sectorA[4].stellarClass, 'black_hole');
+  assert.equal(sectorA[6].stellarClass, 'pulsar');
+
+  // Verify diverse star types and binary companions exist across the sector
+  const typesPresent = new Set(sectorA.map((s) => s.starType));
+  for (const expected of [
+    'red_dwarf',
+    'orange_star',
+    'yellow_star',
+    'blue_giant',
+    'red_giant',
+    'white_dwarf',
+    'black_hole',
+    'pulsar',
+  ] as const) {
+    assert.ok(typesPresent.has(expected), `Expected ${expected} in 64-system sector`);
+  }
+
+  const binaries = sectorA.filter((s) => Boolean(s.binaryCompanion));
+  assert.ok(binaries.length >= 4, 'Expected occasional binary star systems in sector');
+  for (const bin of binaries) {
+    const comp = bin.binaryCompanion!;
+    assert.ok(comp.orbitRadiusMeters >= 60000 && comp.orbitRadiusMeters <= 73000);
+    const pos = computeBinaryCompanionPosition(comp, 12);
+    assert.ok(Math.abs(pos.y) > 15000, 'Binary companion orbits elevated outside ecliptic');
+  }
+});
+
+test('star thermal, scoop, and arrival safety radii scale cleanly with star radius across all star types', () => {
+  const sector = generateGalaxySector(1984);
+  const redGiantSys = sector.find((s) => s.starType === 'red_giant')!;
+  const whiteDwarfSys = sector.find((s) => s.starType === 'white_dwarf')!;
+  const blueGiantSys = sector.find((s) => s.starType === 'blue_giant')!;
+  const blackHoleSys = sector.find((s) => s.stellarClass === 'black_hole')!;
+
+  const rgRadii = computeStarRadii('standard', 'red_giant');
+  const wdRadii = computeStarRadii('standard', 'white_dwarf');
+  assert.ok(wdRadii.sunRadius < STAR_CATALOG.red_dwarf.radiusMeters);
+  assert.ok(rgRadii.sunRadius > STAR_CATALOG.blue_giant.radiusMeters);
+  assert.equal(rgRadii.sunThermalRadius - rgRadii.sunRadius, 350);
+  assert.equal(rgRadii.sunScoopRadius - rgRadii.sunThermalRadius, 2050);
+  assert.equal(wdRadii.sunThermalRadius - wdRadii.sunRadius, 350);
+  assert.equal(wdRadii.sunScoopRadius - wdRadii.sunThermalRadius, 2050);
+
+  const rgLayout = generateSystemLayout(redGiantSys);
+  const wdLayout = generateSystemLayout(whiteDwarfSys);
+  const bgLayout = generateSystemLayout(blueGiantSys);
+  const bhLayout = generateSystemLayout(blackHoleSys);
+
+  assert.equal(rgLayout.sunRadius, STAR_CATALOG.red_giant.radiusMeters);
+  assert.equal(rgLayout.sunThermalRadius, STAR_CATALOG.red_giant.radiusMeters + 350);
+  assert.equal(rgLayout.sunScoopRadius, STAR_CATALOG.red_giant.radiusMeters + 350 + 2050);
+  assert.equal(wdLayout.sunRadius, STAR_CATALOG.white_dwarf.radiusMeters);
+  assert.equal(bgLayout.sunRadius, STAR_CATALOG.blue_giant.radiusMeters);
+  assert.equal(bhLayout.sunScoopRadius, 0);
+
+  // Arrival safety respects scaled Red Giant scoop boundary
+  assert.equal(
+    isArrivalPositionSafe(rgLayout, { x: rgLayout.sunScoopRadius + 500, y: 0, z: 0 }),
+    false
+  );
+  assert.equal(isArrivalPositionSafe(rgLayout, rgLayout.arrivalPosition), true);
+});
+
+test('star map hides star type until discovered and sky/backdrop reflect primary star type', () => {
+  const sector = generateGalaxySector(1984);
+  const singleSys = sector.find(
+    (s) => s.stellarClass === 'standard' && !s.binaryCompanion && s.index > 0
+  )!;
+  const binarySys = sector.find((s) => Boolean(s.binaryCompanion))!;
+  const redDwarfSys = sector.find((s) => s.starType === 'red_dwarf')!;
+  const blueGiantSys = sector.find((s) => s.starType === 'blue_giant')!;
+
+  const hidden = getVisibleSystemPhenomena(binarySys, ['sys-0']);
+  assert.equal(hidden.isDiscovered, false);
+  assert.equal(hidden.stellarLabel, 'Uncharted');
+
+  const revealedSingle = getVisibleSystemPhenomena(singleSys, ['sys-0', singleSys.id]);
+  assert.equal(revealedSingle.stellarLabel, STAR_CATALOG[singleSys.starType!].label);
+
+  const revealedBinary = getVisibleSystemPhenomena(binarySys, ['sys-0', binarySys.id]);
+  assert.match(revealedBinary.stellarLabel, /^Binary: .+ \+ .+$/);
+  assert.equal(revealedBinary.stellarLabel, formatStarTypeLabel(binarySys));
+
+  const voidRed = computeStarSkyVoidHex('red_dwarf', null);
+  const voidBlue = computeStarSkyVoidHex('blue_giant', null);
+  assert.notEqual(voidRed, voidBlue);
+
+  const palRed = computeSystemBackdropPalette(redDwarfSys);
+  const palBlue = computeSystemBackdropPalette(blueGiantSys);
+  assert.notEqual(palRed.baseVoidHex, palBlue.baseVoidHex);
+  assert.notEqual(palRed.bandSecondaryHex, palBlue.bandSecondaryHex);
+  assert.ok(palBlue.bandIntensity > 0.2 && palBlue.bandIntensity < 0.6);
+});
+
+
 
 
 

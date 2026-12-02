@@ -1560,6 +1560,18 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                         }
                       />
 
+                      {/* Discovered Binary Companion Star Speck */}
+                      {vis.isDiscovered && sys.binaryCompanion && (
+                        <circle
+                          cx={sx + 4.9 * iconScale}
+                          cy={sy - 4.1 * iconScale}
+                          r={1.7 * iconScale}
+                          fill={sys.binaryCompanion.cssColor}
+                          stroke="#050811"
+                          strokeWidth={0.75 * iconScale}
+                        />
+                      )}
+
                       {/* Anti-Overlap Zoom-Scaled System Label */}
                       {placement && (
                         <text
@@ -1955,6 +1967,24 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                   </div>
                 </div>
 
+                <div className="mt-2.5 flex justify-between items-start gap-3 font-mono-tech text-xs">
+                  <span className="text-slate-400 shrink-0">Star Type</span>
+                  <span
+                    data-testid="map-system-star-type"
+                    className={`text-right leading-snug ${
+                      !inspectedPhenomena.isDiscovered
+                        ? 'text-slate-400 italic'
+                        : inspected.binaryCompanion
+                          ? 'text-amber-200 font-semibold'
+                          : 'text-slate-200 font-semibold'
+                    }`}
+                  >
+                    {inspectedPhenomena.isDiscovered
+                      ? inspectedPhenomena.stellarLabel
+                      : 'Uncharted'}
+                  </span>
+                </div>
+
                 <div className="mt-1.5 flex justify-between items-start gap-3 font-mono-tech text-xs">
                   <span className="text-slate-400 shrink-0">Phenomena</span>
                   <span
@@ -1967,7 +1997,12 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                           : 'text-slate-300'
                     }`}
                   >
-                    {inspectedPhenomena.isDiscovered ? inspectedPhenomena.summaryLabel : 'Uncharted'}
+                    {!inspectedPhenomena.isDiscovered
+                      ? 'Uncharted'
+                      : inspectedPhenomena.anomalyLabel ||
+                          inspected.stellarClass !== 'standard'
+                        ? inspectedPhenomena.summaryLabel
+                        : 'None Detected'}
                   </span>
                 </div>
 

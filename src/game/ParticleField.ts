@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { createSunCoronaTexture } from './LowPolyHelpers';
+import {
+  computeBinaryCompanionPosition,
+  computeStarRadii,
+  STAR_CATALOG,
+  type StarGlowSoftness,
+  type StarTypeSpec,
+} from './starCatalog';
 import {
   computeNearDustParams,
   computeStarLayerOffset,
@@ -11,7 +17,13 @@ import {
   STAR_LAYER_RADII,
   type NearDustParams,
 } from './spaceDepth';
-import type { StarSystem, VisualQuality } from './types';
+import type {
+  BinaryCompanionSpec,
+  StarSystem,
+  StarTypeId,
+  Vec3Like,
+  VisualQuality,
+} from './types';
 
 const MAX_DUST_COUNT = 130;
 const DUST_BOX_SIZE = 220;
@@ -131,6 +143,49 @@ const _randDir = new THREE.Vector3();
 const _tangentDir = new THREE.Vector3();
 const _tangentAlt = new THREE.Vector3();
 const _xAxis = new THREE.Vector3(1, 0, 0);
+
+function createStarGlowTexture(softness: StarGlowSoftness): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const cx = size / 2;
+    const grad = ctx.createRadialGradient(cx, cx, 4, cx, cx, cx);
+    if (softness === 'crisp') {
+      grad.addColorStop(0, 'rgba(255, 255, 255, 1.0)');
+      grad.addColorStop(0.1, 'rgba(240, 252, 255, 0.94)');
+      grad.addColorStop(0.24, 'rgba(215, 245, 255, 0.42)');
+      grad.addColorStop(0.52, 'rgba(180, 230, 255, 0.08)');
+      grad.addColorStop(0.8, 'rgba(120, 180, 255, 0.01)');
+      grad.addColorStop(1, 'rgba(9, 13, 22, 0)');
+    } else if (softness === 'soft') {
+      grad.addColorStop(0, 'rgba(255, 246, 235, 0.94)');
+      grad.addColorStop(0.22, 'rgba(255, 212, 165, 0.72)');
+      grad.addColorStop(0.54, 'rgba(240, 148, 100, 0.24)');
+      grad.addColorStop(0.84, 'rgba(150, 90, 140, 0.06)');
+      grad.addColorStop(1, 'rgba(9, 13, 22, 0)');
+    } else if (softness === 'diffuse') {
+      grad.addColorStop(0, 'rgba(255, 244, 228, 0.9)');
+      grad.addColorStop(0.26, 'rgba(255, 200, 142, 0.68)');
+      grad.addColorStop(0.56, 'rgba(245, 142, 78, 0.34)');
+      grad.addColorStop(0.82, 'rgba(180, 95, 70, 0.11)');
+      grad.addColorStop(1, 'rgba(9, 13, 22, 0)');
+    } else {
+      grad.addColorStop(0, 'rgba(255, 250, 232, 1.0)');
+      grad.addColorStop(0.18, 'rgba(255, 218, 145, 0.85)');
+      grad.addColorStop(0.45, 'rgba(255, 162, 82, 0.30)');
+      grad.addColorStop(0.75, 'rgba(130, 100, 210, 0.08)');
+      grad.addColorStop(1, 'rgba(9, 13, 22, 0)');
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
 
 function createAccretionDiskTexture(): THREE.CanvasTexture {
   const size = 256;
@@ -517,11 +572,21 @@ export class ParticleField {
   private readonly burstPool: BurstParticle[] = [];
   private burstCursor = 0;
   private readonly sunLight: THREE.DirectionalLight;
+  private readonly sunGlowTextures: Record<StarGlowSoftness, THREE.CanvasTexture>;
+  private readonly sunCoreMesh: THREE.Mesh;
   private readonly sunCoreMat: THREE.MeshBasicMaterial;
   private readonly sunSprite: THREE.Sprite;
   private readonly sunSpriteMat: THREE.SpriteMaterial;
   private readonly sunOuterSprite: THREE.Sprite;
   private readonly sunOuterSpriteMat: THREE.SpriteMaterial;
+  private readonly companionGroup: THREE.Group;
+  private readonly companionCoreMesh: THREE.Mesh;
+  private readonly companionCoreMat: THREE.MeshBasicMaterial;
+  private readonly companionInnerSprite: THREE.Sprite;
+  private readonly companionInnerSpriteMat: THREE.SpriteMaterial;
+  private readonly companionOuterSprite: THREE.Sprite;
+  private readonly companionOuterSpriteMat: THREE.SpriteMaterial;
+  private readonly companionPosScratch: Vec3Like = { x: 0, y: 0, z: 0 };
   private readonly bhHaloSprite: THREE.Sprite;
   private readonly pulsarGlowSprite: THREE.Sprite;
   private readonly blackHoleDiskMesh: THREE.Mesh;
@@ -534,6 +599,8 @@ export class ParticleField {
   private readonly moteNearTint = new THREE.Color(0xbae6fd);
   private readonly moteFarTint = new THREE.Color(0xc7d2fe);
   private currentStellarClass: 'standard' | 'black_hole' | 'pulsar' = 'standard';
+  private currentStarSpec: StarTypeSpec = STAR_CATALOG.yellow_star;
+  private activeCompanion: BinaryCompanionSpec | null = null;
   private visualQuality: VisualQuality = 'high';
   private activeDustCount = MAX_DUST_COUNT;
   private activeMidDebrisCount = MAX_MID_DEBRIS_COUNT;
@@ -821,13 +888,20 @@ export class ParticleField {
     this.sunGroup = new THREE.Group();
     this.sunGroup.position.set(0, 0, 0);
 
+    this.sunGlowTextures = {
+      crisp: createStarGlowTexture('crisp'),
+      medium: createStarGlowTexture('medium'),
+      soft: createStarGlowTexture('soft'),
+      diffuse: createStarGlowTexture('diffuse'),
+    };
+    const sunHaloTex = this.sunGlowTextures.medium;
+
     // 3a. Standard Star
     this.standardSunGroup = new THREE.Group();
     this.sunCoreMat = new THREE.MeshBasicMaterial({ color: 0xfff3d1, fog: false });
-    const sunCore = new THREE.Mesh(new THREE.IcosahedronGeometry(1400, 2), this.sunCoreMat);
-    this.standardSunGroup.add(sunCore);
+    this.sunCoreMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(1400, 2), this.sunCoreMat);
+    this.standardSunGroup.add(this.sunCoreMesh);
 
-    const sunHaloTex = createSunCoronaTexture();
     this.sunSpriteMat = new THREE.SpriteMaterial({
       map: sunHaloTex,
       color: 0xffd188,
@@ -853,6 +927,42 @@ export class ParticleField {
     this.sunOuterSprite = new THREE.Sprite(this.sunOuterSpriteMat);
     this.sunOuterSprite.scale.set(11200, 11200, 1);
     this.standardSunGroup.add(this.sunOuterSprite);
+
+    // Distant Binary Companion Star (outer sky orbit, toggled per system)
+    this.companionGroup = new THREE.Group();
+    this.companionGroup.visible = false;
+    this.companionCoreMat = new THREE.MeshBasicMaterial({ color: 0xfca5a5, fog: false });
+    this.companionCoreMesh = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(1, 2),
+      this.companionCoreMat
+    );
+    this.companionGroup.add(this.companionCoreMesh);
+
+    this.companionInnerSpriteMat = new THREE.SpriteMaterial({
+      map: this.sunGlowTextures.soft,
+      color: 0xdc2626,
+      transparent: true,
+      opacity: 0.85,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    this.companionInnerSprite = new THREE.Sprite(this.companionInnerSpriteMat);
+    this.companionGroup.add(this.companionInnerSprite);
+
+    this.companionOuterSpriteMat = new THREE.SpriteMaterial({
+      map: this.sunGlowTextures.soft,
+      color: 0xdc2626,
+      transparent: true,
+      opacity: 0.36,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    this.companionOuterSprite = new THREE.Sprite(this.companionOuterSpriteMat);
+    this.companionGroup.add(this.companionOuterSprite);
+
+    this.standardSunGroup.add(this.companionGroup);
     this.sunGroup.add(this.standardSunGroup);
 
     // 3b. Black Hole Singularity + Photon Ring + Swirling Accretion Disk
@@ -1065,8 +1175,8 @@ export class ParticleField {
     this.setVisualQuality(isSoftwareGl ? 'low' : 'high');
   }
 
-  public readonly sunCoreRadius = 1400;
-  public readonly sunScoopRadius = 3800;
+  public sunCoreRadius = 1400;
+  public sunScoopRadius = 3800;
 
   public getSunWorldPosition(): THREE.Vector3 {
     return this.sunGroup.position;
@@ -1112,6 +1222,7 @@ export class ParticleField {
     this.backdropMat.uniforms.uOctaves.value = cfg.backdropOctaves;
     this.shootingStarsEnabled = cfg.shootingStarsEnabled;
     this.shootingStarLines.visible = cfg.shootingStarsEnabled;
+    this.companionOuterSprite.visible = quality !== 'low';
   }
 
   public getVisualQuality(): VisualQuality {
@@ -1401,19 +1512,95 @@ export class ParticleField {
     coreHex: number,
     coronaHex: number,
     lightHex: number,
-    stellarClass: 'standard' | 'black_hole' | 'pulsar' = 'standard'
+    stellarClass: 'standard' | 'black_hole' | 'pulsar' = 'standard',
+    starType?: StarTypeId,
+    binaryCompanion?: BinaryCompanionSpec | null
   ): void {
     this.currentStellarClass = stellarClass;
     this.standardSunGroup.visible = stellarClass === 'standard';
     this.blackHoleGroup.visible = stellarClass === 'black_hole';
     this.pulsarGroup.visible = stellarClass === 'pulsar';
 
+    const resolvedType: StarTypeId =
+      starType ??
+      (stellarClass === 'black_hole'
+        ? 'black_hole'
+        : stellarClass === 'pulsar'
+          ? 'pulsar'
+          : 'yellow_star');
+    const spec = STAR_CATALOG[resolvedType] ?? STAR_CATALOG.yellow_star;
+    this.currentStarSpec = spec;
+
+    const radii = computeStarRadii(stellarClass, resolvedType);
+    this.sunCoreRadius = radii.sunRadius;
+    this.sunScoopRadius = radii.sunScoopRadius;
+
     this.sunCoreMat.color.setHex(coreHex);
+    this.sunCoreMesh.scale.setScalar(spec.radiusMeters / 1400);
+
+    const glowTex = this.sunGlowTextures[spec.glowSoftness];
+    if (this.sunSpriteMat.map !== glowTex) {
+      this.sunSpriteMat.map = glowTex;
+      this.sunSpriteMat.needsUpdate = true;
+    }
+    if (this.sunOuterSpriteMat.map !== glowTex) {
+      this.sunOuterSpriteMat.map = glowTex;
+      this.sunOuterSpriteMat.needsUpdate = true;
+    }
+
     this.sunSpriteMat.color.setHex(coronaHex);
+    this.sunSpriteMat.opacity = spec.innerOpacity;
     this.sunOuterSpriteMat.color.setHex(coronaHex);
+    this.sunOuterSpriteMat.opacity = spec.outerOpacity;
+
+    const innerBase = spec.radiusMeters * spec.innerGlowScale * 2;
+    const outerBase = spec.radiusMeters * spec.outerGlowScale * 2;
+    this.sunSprite.scale.set(innerBase, innerBase, 1);
+    this.sunOuterSprite.scale.set(outerBase, outerBase, 1);
+
     this.sunLight.color.setHex(lightHex);
-    this.sunLight.intensity =
-      stellarClass === 'black_hole' ? 1.95 : stellarClass === 'pulsar' ? 2.95 : 2.75;
+    this.sunLight.intensity = spec.lightIntensity;
+
+    this.activeCompanion = stellarClass === 'standard' ? (binaryCompanion ?? null) : null;
+    if (this.activeCompanion) {
+      const compSpec = STAR_CATALOG[this.activeCompanion.starType] ?? STAR_CATALOG.red_dwarf;
+      const compTex = this.sunGlowTextures[compSpec.glowSoftness];
+      this.companionGroup.visible = true;
+      this.companionCoreMat.color.setHex(this.activeCompanion.coreColorHex);
+      this.companionCoreMesh.scale.setScalar(this.activeCompanion.radiusMeters);
+
+      if (this.companionInnerSpriteMat.map !== compTex) {
+        this.companionInnerSpriteMat.map = compTex;
+        this.companionInnerSpriteMat.needsUpdate = true;
+      }
+      if (this.companionOuterSpriteMat.map !== compTex) {
+        this.companionOuterSpriteMat.map = compTex;
+        this.companionOuterSpriteMat.needsUpdate = true;
+      }
+
+      this.companionInnerSpriteMat.color.setHex(this.activeCompanion.coronaColorHex);
+      this.companionInnerSpriteMat.opacity = compSpec.innerOpacity * 0.92;
+      this.companionOuterSpriteMat.color.setHex(this.activeCompanion.coronaColorHex);
+      this.companionOuterSpriteMat.opacity = compSpec.outerOpacity * 0.78;
+      this.companionOuterSprite.visible = this.visualQuality !== 'low';
+
+      computeBinaryCompanionPosition(
+        this.activeCompanion,
+        this.timeAccum,
+        this.companionPosScratch
+      );
+      this.companionGroup.position.set(
+        this.companionPosScratch.x,
+        this.companionPosScratch.y,
+        this.companionPosScratch.z
+      );
+      const compInner = this.activeCompanion.radiusMeters * compSpec.innerGlowScale * 2;
+      const compOuter = this.activeCompanion.radiusMeters * compSpec.outerGlowScale * 2;
+      this.companionInnerSprite.scale.set(compInner, compInner, 1);
+      this.companionOuterSprite.scale.set(compOuter, compOuter, 1);
+    } else {
+      this.companionGroup.visible = false;
+    }
   }
 
   public updateSunLightFocus(focusPos: THREE.Vector3): void {
@@ -1470,13 +1657,53 @@ export class ParticleField {
     // 0. Stellar centerpiece living motion & distant angular prominence floor
     const sunDist = shipPos.length();
     if (this.currentStellarClass === 'standard') {
-      const pulse = 1 + Math.sin(this.timeAccum * 1.45) * 0.04;
-      const innerScale = Math.max(5600 * pulse, sunDist * 0.042);
+      const spec = this.currentStarSpec;
+      const pulseWave = Math.sin(this.timeAccum * spec.pulseFreq);
+      const pulse = 1 + pulseWave * spec.pulseAmp;
+      const coreScale = (spec.radiusMeters / 1400) * (1 + pulseWave * spec.pulseAmp * 0.28);
+      this.sunCoreMesh.scale.setScalar(coreScale);
+
+      const baseInner = spec.radiusMeters * spec.innerGlowScale * 2;
+      const innerScale = Math.max(baseInner * pulse, sunDist * spec.distantAngularInner);
       this.sunSprite.scale.set(innerScale, innerScale, 1);
-      const outerPulse = 1 + Math.cos(this.timeAccum * 0.95) * 0.06;
-      const outerScale = Math.max(11200 * outerPulse, sunDist * 0.088);
+
+      const outerPulse =
+        1 + Math.cos(this.timeAccum * (spec.pulseFreq * 0.68)) * (spec.pulseAmp * 1.35);
+      const baseOuter = spec.radiusMeters * spec.outerGlowScale * 2;
+      const outerScale = Math.max(baseOuter * outerPulse, sunDist * spec.distantAngularOuter);
       this.sunOuterSprite.scale.set(outerScale, outerScale, 1);
-      this.sunOuterSpriteMat.opacity = 0.44 + Math.sin(this.timeAccum * 1.2) * 0.06;
+      this.sunOuterSpriteMat.opacity = Math.max(
+        0.18,
+        spec.outerOpacity +
+          Math.sin(this.timeAccum * spec.pulseFreq * 0.82) * Math.max(0.03, spec.pulseAmp * 0.9)
+      );
+
+      if (this.activeCompanion) {
+        computeBinaryCompanionPosition(
+          this.activeCompanion,
+          this.timeAccum,
+          this.companionPosScratch
+        );
+        this.companionGroup.position.set(
+          this.companionPosScratch.x,
+          this.companionPosScratch.y,
+          this.companionPosScratch.z
+        );
+        const compDist = this.companionGroup.position.distanceTo(shipPos);
+        const compSpec = STAR_CATALOG[this.activeCompanion.starType] ?? STAR_CATALOG.red_dwarf;
+        const compPulse =
+          1 + Math.sin(this.timeAccum * compSpec.pulseFreq + 1.3) * compSpec.pulseAmp;
+        const compInner = Math.max(
+          this.activeCompanion.radiusMeters * compSpec.innerGlowScale * 2 * compPulse,
+          compDist * 0.022
+        );
+        const compOuter = Math.max(
+          this.activeCompanion.radiusMeters * compSpec.outerGlowScale * 2 * compPulse,
+          compDist * 0.048
+        );
+        this.companionInnerSprite.scale.set(compInner, compInner, 1);
+        this.companionOuterSprite.scale.set(compOuter, compOuter, 1);
+      }
     } else if (this.currentStellarClass === 'black_hole') {
       this.blackHoleDiskMesh.rotation.z += dt * 0.35;
       this.blackHoleOuterDiskMesh.rotation.y -= dt * 0.22;

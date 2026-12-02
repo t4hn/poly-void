@@ -38,6 +38,30 @@ export type TargetKind =
 
 export type StellarClass = 'standard' | 'black_hole' | 'pulsar';
 
+export type StarTypeId =
+  | 'red_dwarf'
+  | 'orange_star'
+  | 'yellow_star'
+  | 'blue_giant'
+  | 'red_giant'
+  | 'white_dwarf'
+  | 'black_hole'
+  | 'pulsar';
+
+export interface BinaryCompanionSpec {
+  starType: 'red_dwarf' | 'orange_star' | 'white_dwarf';
+  label: string;
+  shortLabel: string;
+  radiusMeters: number;
+  coreColorHex: number;
+  coronaColorHex: number;
+  cssColor: string;
+  orbitRadiusMeters: number;
+  orbitPhaseRad: number;
+  orbitInclinationRad: number;
+  orbitAngularSpeed: number;
+}
+
 export type SpaceAnomalyType = 'comet' | 'nebula' | 'derelict';
 
 export type PlanetArchetype = 'terrestrial' | 'arid' | 'volcanic' | 'gas_giant';
@@ -123,6 +147,8 @@ export interface StarSystem {
   stationArchetype: StationArchetype;
   stationName: string;
   stellarClass: StellarClass;
+  starType?: StarTypeId;
+  binaryCompanion?: BinaryCompanionSpec | null;
   anomalyType: SpaceAnomalyType | null;
   anomalyName?: string;
   anomalyPaletteHex?: number;

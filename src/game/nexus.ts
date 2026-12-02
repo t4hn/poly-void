@@ -9,6 +9,7 @@ import {
 import { CRUISE_SPEED_MULTIPLIER } from './flightMath';
 import { distanceLY, type MultiHopRoutePlan } from './galaxy';
 import { getVisibleSystemPhenomena } from './phenomena';
+import { formatStarTypeLabel } from './starCatalog';
 import {
   SHIP_CLASSES,
   formatEconomyShortList,
@@ -413,10 +414,10 @@ export interface NexusDatabaseData {
   };
 }
 
-function formatStellarClassLabel(stellarClass: StellarClass): string {
-  if (stellarClass === 'black_hole') return 'Black Hole Singularity';
-  if (stellarClass === 'pulsar') return 'Spinning Pulsar';
-  return 'Main Sequence Star';
+function formatStellarClassLabel(
+  sys: Pick<StarSystem, 'index' | 'stellarClass' | 'starType' | 'binaryCompanion'>
+): string {
+  return formatStarTypeLabel(sys);
 }
 
 export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewData {
@@ -882,7 +883,7 @@ export function selectNexusDatabase(params: {
       isCurrentSystem: sys.id === currentSystem.id,
       discovered,
       marketLogged,
-      stellarClassLabel: discovered ? formatStellarClassLabel(sys.stellarClass) : null,
+      stellarClassLabel: discovered ? formatStellarClassLabel(sys) : null,
       anomalyStatusLabel,
       anomalyMasked: !discovered,
       marketRecordedAt: marketRecord?.recordedAt ?? null,
