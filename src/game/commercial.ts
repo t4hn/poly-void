@@ -133,7 +133,7 @@ const FACTION_COMMERCIAL_ROSTERS: Record<FactionName, FactionCommercialRoster> =
       'Foundry Mineral Barge',
       'Auroran Bulk Miner',
     ],
-    cargoPool: ['titanium', 'palladium', 'alloys'],
+    cargoPool: ['titanium', 'palladium', 'alloys', 'precious_metals', 'volatile_isotopes'],
   },
   'The Veil': {
     radarKind: 'unknown',
@@ -145,7 +145,7 @@ const FACTION_COMMERCIAL_ROSTERS: Record<FactionName, FactionCommercialRoster> =
       'Signal-Masked Craft',
       'Harmonic Probe',
     ],
-    cargoPool: ['machinery', 'platinum', 'luxury_goods'],
+    cargoPool: ['machinery', 'platinum', 'luxury_goods', 'cybernetics'],
   },
   'The Elysian Commonwealth': {
     radarKind: 'commercial',
@@ -181,7 +181,7 @@ const FACTION_COMMERCIAL_ROSTERS: Record<FactionName, FactionCommercialRoster> =
       'Corellian Venture',
       'Syndicate Freighter',
     ],
-    cargoPool: ['luxury_goods', 'alloys', 'platinum'],
+    cargoPool: ['luxury_goods', 'alloys', 'platinum', 'precious_metals'],
   },
   'The Unaligned': {
     radarKind: 'commercial',
@@ -193,7 +193,7 @@ const FACTION_COMMERCIAL_ROSTERS: Record<FactionName, FactionCommercialRoster> =
       'Rim Tramp Hauler',
       'Frontier Bulk Craft',
     ],
-    cargoPool: ['titanium', 'alloys', 'machinery'],
+    cargoPool: ['titanium', 'alloys', 'machinery', 'forbidden_relics'],
   },
 };
 

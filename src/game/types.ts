@@ -82,6 +82,30 @@ export type StationArchetype =
   | 'biosphere'
   | 'freeport';
 
+export type ServiceId =
+  | 'market'
+  | 'outfitting'
+  | 'shipyard'
+  | 'repair'
+  | 'refuel'
+  | 'contracts'
+  | 'security'
+  | 'blackMarket';
+
+export type StationStructureId = 'orbital_station';
+
+export type StationDockStyle = 'coriolis_bay';
+
+export type StationMeshVariant = 'archetype';
+
+export interface StationStructureSpec {
+  id: StationStructureId;
+  label: string;
+  services: readonly ServiceId[];
+  dockStyle: StationDockStyle;
+  meshVariant: StationMeshVariant;
+}
+
 export type EconomyType =
   | 'Rich Industrial'
   | 'Poor Industrial'
@@ -96,7 +120,15 @@ export type SalvageCommodityId =
   | 'platinum'
   | 'alloys'
   | 'machinery'
-  | 'luxury_goods';
+  | 'luxury_goods'
+  | 'precious_metals'
+  | 'volatile_isotopes'
+  | 'cybernetics'
+  | 'munitions'
+  | 'veil_resonators'
+  | 'narcotics'
+  | 'forbidden_relics'
+  | 'encrypted_ai_cores';
 
 export type ShipClassId = 'courier' | 'cobra_mk3' | 'asp_explorer' | 'python_corvette';
 
@@ -146,6 +178,7 @@ export interface StarSystem {
   faction: FactionName;
   stationArchetype: StationArchetype;
   stationName: string;
+  structureId?: StationStructureId;
   stellarClass: StellarClass;
   starType?: StarTypeId;
   binaryCompanion?: BinaryCompanionSpec | null;
@@ -303,6 +336,30 @@ export interface HudSnapshot {
   docking: DockingAlignment;
   alertMessage: string | null;
   activeContracts: Contract[];
+  bountyHeat: number;
+  patrolScanHail: PatrolScanHail | null;
+}
+
+export interface PatrolScanFlaggedItem {
+  commodityId: string;
+  commodityName: string;
+  quantity: number;
+  estimatedValue: number;
+}
+
+export interface PatrolScanHail {
+  patrolId: string;
+  patrolName: string;
+  faction: FactionName;
+  securityLevel: SecurityLevel;
+  timeRemainingSec: number;
+  totalDurationSec: number;
+  flaggedItems: PatrolScanFlaggedItem[];
+  hasContraband: boolean;
+  bountyHeat: number;
+  estimatedFineCr: number;
+  heatDeltaIfCaught: number;
+  reasonLabel: string;
 }
 
 export type ContractType = 'haulage' | 'bounty' | 'mining' | 'survey';
@@ -331,6 +388,15 @@ export interface Contract {
   status: ContractStatus;
 }
 
+export type CommodityCategory =
+  | 'Provisions'
+  | 'Materials'
+  | 'Industrial'
+  | 'High-Tech & Luxuries'
+  | 'Contraband';
+
+export type CommodityLegality = 'legal' | 'contraband';
+
 export interface CommodityMarketItem {
   id: string;
   name: string;
@@ -338,8 +404,11 @@ export interface CommodityMarketItem {
   basePrice: number;
   price: number;
   stock: number;
-  category: 'Provisions' | 'Materials' | 'Industrial' | 'High-Tech';
+  category: CommodityCategory;
   trend: 'up' | 'down' | 'flat';
+  legality?: CommodityLegality;
+  factionSpecialty?: FactionName;
+  specialtyNote?: string;
 }
 
 export interface VisitedMarketRecord {
@@ -371,6 +440,11 @@ export interface TradingState {
   systemName: string;
   economy: EconomyType;
   techLevel: number;
+  faction?: FactionName;
+  stationArchetype?: StationArchetype;
+  structureId?: StationStructureId;
+  securityLevel?: SecurityLevel;
+  bountyHeat?: number;
   market: CommodityMarketItem[];
   availableContracts?: Contract[];
   activeContracts?: Contract[];
@@ -379,4 +453,6 @@ export interface TradingState {
   discoveredSystemIds?: string[];
   visitedMarkets?: Record<string, VisitedMarketRecord>;
   factionReputation?: Partial<Record<FactionName, number>>;
+  factionHostility?: Partial<Record<FactionName, number>>;
+  careerFlightSec?: number;
 }

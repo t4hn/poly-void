@@ -1,3 +1,4 @@
+import { SMUGGLING_BALANCE_CONFIG } from './smugglingConfig';
 import type {
   EconomyType,
   FactionName,
@@ -367,6 +368,56 @@ export function addFactionReputation(
     previousStanding,
     newStanding,
     promoted: newStanding.tierIndex > previousStanding.tierIndex,
+  };
+}
+
+export function createInitialFactionHostility(): Record<FactionName, number> {
+  return {
+    'The Terran Directorate': 0,
+    'The Auroran Assembly': 0,
+    'The Veil': 0,
+    'The Elysian Commonwealth': 0,
+    'The Corellian Bloc': 0,
+    'The Reach Federation': 0,
+    'The Unaligned': 0,
+  };
+}
+
+export function sanitizeFactionHostility(
+  raw?: Partial<Record<string, number>> | null
+): Record<FactionName, number> {
+  const base = createInitialFactionHostility();
+  if (!raw || typeof raw !== 'object') return base;
+  const maxHostility = SMUGGLING_BALANCE_CONFIG.reputationAndHostility.maxHostility;
+  for (const faction of CANONICAL_FACTIONS) {
+    const val = raw[faction];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      base[faction] = Math.max(0, Math.min(maxHostility, Math.round(val)));
+    }
+  }
+  return base;
+}
+
+export function addFactionHostility(
+  currentMap: Partial<Record<FactionName, number>> | undefined,
+  faction: FactionName,
+  delta: number
+): {
+  nextMap: Record<FactionName, number>;
+  previousHostility: number;
+  newHostility: number;
+} {
+  const clean = sanitizeFactionHostility(currentMap);
+  const maxHostility = SMUGGLING_BALANCE_CONFIG.reputationAndHostility.maxHostility;
+  const previousHostility = clean[faction] ?? 0;
+  const newHostility = Math.max(0, Math.min(maxHostility, Math.round(previousHostility + delta)));
+  return {
+    nextMap: {
+      ...clean,
+      [faction]: newHostility,
+    },
+    previousHostility,
+    newHostility,
   };
 }
 

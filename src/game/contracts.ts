@@ -195,6 +195,7 @@ export function generateBulletinBoard(
         name: 'Food',
         estimatedPrice: 16,
         factor: 1,
+        legality: 'legal' as const,
       };
     let qtyA = 4 + Math.floor(seededUnit(seedBase + 2) * Math.max(1, maxSafeQty - 3));
     let titleA = `Freight Charter: ${commA.name} → ${destA?.system.name ?? ''}`;
@@ -203,20 +204,33 @@ export function generateBulletinBoard(
     let sigTagA: string | undefined;
 
     if (faction === 'The Auroran Assembly') {
+      const preciousItem = currentMarket.find((m) => m.id === 'precious_metals');
+      const isoItem = currentMarket.find((m) => m.id === 'volatile_isotopes');
       const alloyItem = currentMarket.find((m) => m.id === 'alloys')!;
       const mineralItem = currentMarket.find((m) => m.id === 'minerals')!;
-      const chosen = seededUnit(seedBase + 12) > 0.45 ? alloyItem : mineralItem;
+      const rollA = seededUnit(seedBase + 12);
+      const chosen =
+        rollA > 0.72 && preciousItem
+          ? preciousItem
+          : rollA > 0.48 && isoItem
+            ? isoItem
+            : rollA > 0.25
+              ? alloyItem
+              : mineralItem;
       destA =
         pickReachableTarget(
           reachable,
           seedBase + 1,
-          (s) => s.economy === 'Rich Industrial' || s.economy === 'High-Tech' || s.economy === 'Poor Industrial'
+          (s) =>
+            (s.economy === 'Rich Industrial' || s.economy === 'High-Tech' || s.economy === 'Poor Industrial') &&
+            (chosen.id !== 'volatile_isotopes' || s.faction !== 'The Elysian Commonwealth')
         ) ?? destA;
       commA = {
         id: chosen.id,
         name: chosen.name,
         estimatedPrice: chosen.price,
         factor: 1,
+        legality: chosen.legality ?? 'legal',
       };
       qtyA = Math.min(
         bulkSafeQty,
@@ -229,9 +243,19 @@ export function generateBulletinBoard(
         descA = `Haul ${qtyA}t of foundry-grade ${commA.name} to ${destA.system.name} (${destA.dist.toFixed(1)} LY) for orbital assembly.`;
       }
     } else if (faction === 'The Elysian Commonwealth') {
+      const vintageItem = currentMarket.find((m) => m.id === 'elysian_vintages');
+      const medItem = currentMarket.find((m) => m.id === 'medical_supplies');
       const foodItem = currentMarket.find((m) => m.id === 'food')!;
       const textileItem = currentMarket.find((m) => m.id === 'textiles')!;
-      const chosen = seededUnit(seedBase + 13) > 0.25 ? foodItem : textileItem;
+      const rollE = seededUnit(seedBase + 13);
+      const chosen =
+        rollE > 0.68 && vintageItem
+          ? vintageItem
+          : rollE > 0.45 && medItem
+            ? medItem
+            : rollE > 0.2
+              ? foodItem
+              : textileItem;
       destA =
         pickReachableTarget(
           reachable,
@@ -243,17 +267,21 @@ export function generateBulletinBoard(
         name: chosen.name,
         estimatedPrice: chosen.price,
         factor: 1,
+        legality: chosen.legality ?? 'legal',
       };
-      bonusMultA = 1.16;
-      sigTagA = 'Commonwealth Relief';
+      bonusMultA = 1.18;
+      sigTagA = chosen.id === 'elysian_vintages' ? 'Reserve Export' : 'Commonwealth Relief';
       if (destA) {
-        titleA = `Elysian Relief: ${commA.name} → ${destA.system.name}`;
-        descA = `Deliver ${qtyA}t of biosphere ${commA.name} relief to ${destA.system.name} (${destA.system.economy}, ${destA.dist.toFixed(1)} LY).`;
+        titleA = `Elysian Charter: ${commA.name} → ${destA.system.name}`;
+        descA = `Deliver ${qtyA}t of biosphere ${commA.name} to ${destA.system.name} (${destA.system.economy}, ${destA.dist.toFixed(1)} LY).`;
       }
     } else if (faction === 'The Corellian Bloc') {
+      const vintageItem = currentMarket.find((m) => m.id === 'elysian_vintages');
       const luxItem = currentMarket.find((m) => m.id === 'luxury_goods')!;
       const compItem = currentMarket.find((m) => m.id === 'computers')!;
-      const chosen = seededUnit(seedBase + 14) > 0.45 ? luxItem : compItem;
+      const rollC = seededUnit(seedBase + 14);
+      const chosen =
+        rollC > 0.65 && vintageItem ? vintageItem : rollC > 0.35 ? luxItem : compItem;
       destA =
         pickReachableTarget(
           reachable,
@@ -265,6 +293,7 @@ export function generateBulletinBoard(
         name: chosen.name,
         estimatedPrice: chosen.price,
         factor: 1,
+        legality: chosen.legality ?? 'legal',
       };
       bonusMultA = 1.22;
       sigTagA = 'Bloc Trade Charter';
@@ -273,16 +302,20 @@ export function generateBulletinBoard(
         descA = `Execute a bonded ${commA.name} consortium transfer (${qtyA}t) to ${destA.system.name} Exchange (${destA.dist.toFixed(1)} LY).`;
       }
     } else if (faction === 'The Terran Directorate') {
+      const medItem = currentMarket.find((m) => m.id === 'medical_supplies');
       const machItem = currentMarket.find((m) => m.id === 'machinery')!;
       const compItem = currentMarket.find((m) => m.id === 'computers')!;
+      const rollT = seededUnit(seedBase + 15);
+      const pickedItem =
+        rollT > 0.6 && medItem ? medItem : rollT > 0.3 ? machItem : compItem;
       const chosen =
-        currentHints.bestExports[0] ??
-        ({
-          id: seededUnit(seedBase + 15) > 0.5 ? machItem.id : compItem.id,
-          name: seededUnit(seedBase + 15) > 0.5 ? machItem.name : compItem.name,
-          estimatedPrice: seededUnit(seedBase + 15) > 0.5 ? machItem.price : compItem.price,
+        currentHints.bestExports[0] ?? {
+          id: pickedItem.id,
+          name: pickedItem.name,
+          estimatedPrice: pickedItem.price,
           factor: 1,
-        });
+          legality: pickedItem.legality ?? 'legal',
+        };
       destA =
         pickReachableTarget(
           reachable,
@@ -297,16 +330,27 @@ export function generateBulletinBoard(
         descA = `Deliver ${qtyA}t of ${commA.name} to ${destA.system.name} Orbital under Directorate seal (${destA.dist.toFixed(1)} LY).`;
       }
     } else if (faction === 'The Veil') {
+      const resItem = currentMarket.find((m) => m.id === 'veil_resonators');
       const compItem = currentMarket.find((m) => m.id === 'computers')!;
       const machItem = currentMarket.find((m) => m.id === 'machinery')!;
-      const chosen = seededUnit(seedBase + 16) > 0.4 ? compItem : machItem;
+      const rollV = seededUnit(seedBase + 16);
+      const chosen = rollV > 0.48 && resItem ? resItem : rollV > 0.2 ? compItem : machItem;
+      destA =
+        pickReachableTarget(
+          reachable,
+          seedBase + 1,
+          (s) =>
+            chosen.id !== 'veil_resonators' ||
+            (s.faction !== 'The Terran Directorate' && s.faction !== 'The Reach Federation')
+        ) ?? destA;
       commA = {
         id: chosen.id,
         name: chosen.name,
         estimatedPrice: chosen.price,
         factor: 1,
+        legality: chosen.legality ?? 'legal',
       };
-      bonusMultA = 1.15;
+      bonusMultA = 1.18;
       if (destA) {
         titleA = `Veil Instrument Transfer: ${commA.name} → ${destA.system.name}`;
         descA = `Transport ${qtyA}t of calibrated ${commA.name} modules to ${destA.system.name} (${destA.dist.toFixed(1)} LY).`;
@@ -318,21 +362,28 @@ export function generateBulletinBoard(
         descA = `Deliver ${qtyA}t of ${commA.name} to ${destA.system.name} Orbital (${destA.dist.toFixed(1)} LY).`;
       }
     } else {
-      // The Unaligned
-      const alloyItem = currentMarket.find((m) => m.id === 'alloys')!;
+      // The Unaligned Freeports — Contraband & Blockade Smuggling Runs
+      const narcItem = currentMarket.find((m) => m.id === 'narcotics');
+      const aiItem = currentMarket.find((m) => m.id === 'encrypted_ai_cores');
+      const relicItem = currentMarket.find((m) => m.id === 'forbidden_relics');
+      const munItem = currentMarket.find((m) => m.id === 'munitions');
       const luxItem = currentMarket.find((m) => m.id === 'luxury_goods')!;
-      const chosen = seededUnit(seedBase + 17) > 0.5 ? luxItem : alloyItem;
+      const pool = [narcItem, aiItem, relicItem, munItem, luxItem].filter(
+        (x): x is NonNullable<typeof x> => Boolean(x)
+      );
+      const chosen = pool[Math.floor(seededUnit(seedBase + 17) * pool.length)] ?? luxItem;
       commA = {
         id: chosen.id,
         name: chosen.name,
         estimatedPrice: chosen.price,
         factor: 1,
+        legality: chosen.legality ?? 'legal',
       };
-      bonusMultA = 1.24;
+      bonusMultA = 1.32;
       sigTagA = 'Freeport Hustle';
       if (destA) {
         titleA = `Freeport Blockade Run: ${commA.name} → ${destA.system.name}`;
-        descA = `Smuggle ${qtyA}t of ${commA.name} into ${destA.system.name} (${destA.dist.toFixed(1)} LY) — no manifest questions asked.`;
+        descA = `Run ${qtyA}t of ${commA.name} to ${destA.system.name} (${destA.dist.toFixed(1)} LY) — watch out for customs patrols in flight.`;
       }
     }
 

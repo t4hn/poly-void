@@ -42,6 +42,7 @@ import { formatEconomyShortList, getShipsSoldAtSystem } from '../game/ships';
 import { computeSectorTerritoryLayout } from '../game/territoryMap';
 import {
   DISTRESS_JUMP_FEE,
+  computeRouteLegalRisk,
   computeTradeMemoryAdvice,
   getSystemTradeHints,
 } from '../game/trading';
@@ -67,10 +68,12 @@ interface GalaxyMapModalProps {
   credits: number;
   cargo?: CargoManifest;
   avgCostBasis?: Record<string, number>;
+  bountyHeat?: number;
   activeContracts?: Contract[];
   discoveredSystemIds?: string[];
   visitedMarkets?: Record<string, VisitedMarketRecord>;
   factionReputation?: Partial<Record<FactionName, number>>;
+  factionHostility?: Partial<Record<FactionName, number>>;
   hasFuelScoop?: boolean;
   isDocked: boolean;
   onSelectSystem: (system: StarSystem) => void;
@@ -104,10 +107,12 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
   credits,
   cargo = {},
   avgCostBasis = {},
+  bountyHeat = 0,
   activeContracts = [],
   discoveredSystemIds = ['sys-0'],
   visitedMarkets = {},
   factionReputation = {},
+  factionHostility = {},
   hasFuelScoop = false,
   isDocked,
   onSelectSystem,
@@ -262,6 +267,10 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
     inspectedVisitedRecord
   );
   const tradeMemory = computeTradeMemoryAdvice(inspected, visitedMarkets);
+  const routeLegalRisk = computeRouteLegalRisk(inspected, cargo, bountyHeat, undefined, {
+    factionReputation,
+    factionHostility,
+  });
 
   const inspectedContracts = activeContracts.filter((c) => c.targetSystemId === inspected.id);
   const inspectedPhenomena = getVisibleSystemPhenomena(inspected, discoveredSystemIds);
@@ -2201,8 +2210,15 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                     <div className="space-y-0.5 text-[11px] tabular-nums">
                       {tradeHints.bestExports.map((item) => (
                         <div key={item.id} className="text-emerald-200 flex justify-between gap-2">
-                          <span>{item.name}</span>
-                          <span>
+                          <span className="truncate">
+                            {item.name}
+                            {item.legality === 'contraband' && (
+                              <span className="ml-1 text-[9px] text-rose-300 uppercase">
+                                [BLK]
+                              </span>
+                            )}
+                          </span>
+                          <span className="shrink-0">
                             {tradeHints.priceSource === 'logged' ? '' : '~'}
                             {item.estimatedPrice.toFixed(1)} Cr
                           </span>
@@ -2218,8 +2234,15 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                     <div className="space-y-0.5 text-[11px] tabular-nums">
                       {tradeHints.highDemand.map((item) => (
                         <div key={item.id} className="text-amber-200 flex justify-between gap-2">
-                          <span>{item.name}</span>
-                          <span>
+                          <span className="truncate">
+                            {item.name}
+                            {item.legality === 'contraband' && (
+                              <span className="ml-1 text-[9px] text-rose-300 uppercase">
+                                [BLK]
+                              </span>
+                            )}
+                          </span>
+                          <span className="shrink-0">
                             {tradeHints.priceSource === 'logged' ? '' : '~'}
                             {item.estimatedPrice.toFixed(1)} Cr
                           </span>
@@ -2227,6 +2250,64 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                       ))}
                     </div>
                   </div>
+                </div>
+
+                {/* Customs & Legal Risk Assessment */}
+                <div
+                  data-testid="map-route-legal-risk"
+                  className={`pt-2 border-t border-slate-800 space-y-1.5`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                      Customs &amp; Legal Risk
+                    </span>
+                    <span
+                      data-testid="map-legal-risk-tier"
+                      className={`rounded px-1.5 py-0.5 border text-[9px] font-bold uppercase tracking-wider ${
+                        routeLegalRisk.riskTier === 'Severe' || routeLegalRisk.riskTier === 'High'
+                          ? 'bg-rose-500/20 border-rose-400/55 text-rose-200'
+                          : routeLegalRisk.riskTier === 'Moderate'
+                            ? 'bg-amber-500/18 border-amber-400/50 text-amber-200'
+                            : 'bg-emerald-500/12 border-emerald-400/35 text-emerald-300'
+                      }`}
+                    >
+                      {routeLegalRisk.riskTier} Risk · {routeLegalRisk.scanChancePct}% Scan
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-[10px] tabular-nums">
+                    <div className="flex justify-between gap-1 text-slate-300">
+                      <span className="text-slate-400">Est. Fine</span>
+                      <span className={routeLegalRisk.estimatedFineCr > 0 ? 'text-rose-300 font-semibold' : 'text-slate-300'}>
+                        {routeLegalRisk.estimatedFineCr > 0
+                          ? `${routeLegalRisk.estimatedFineCr.toFixed(0)} Cr`
+                          : '0 Cr'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-1 text-slate-300">
+                      <span className="text-slate-400">Heat Impact</span>
+                      <span className={routeLegalRisk.heatImpactIfCaught > 0 ? 'text-amber-300 font-semibold' : 'text-slate-300'}>
+                        {routeLegalRisk.heatImpactIfCaught > 0
+                          ? `+${routeLegalRisk.heatImpactIfCaught} Heat`
+                          : bountyHeat > 0
+                            ? `Active ${bountyHeat}`
+                            : 'Clean'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {routeLegalRisk.bannedHeldItems.length > 0 ? (
+                    <div className="rounded px-2 py-1 bg-rose-500/12 border border-rose-400/45 text-[10px] text-rose-200">
+                      Contraband at {inspected.name}:{' '}
+                      {routeLegalRisk.bannedHeldItems
+                        .map((b) => `${b.quantity}t ${b.commodityName}`)
+                        .join(', ')}
+                    </div>
+                  ) : routeLegalRisk.isFreeportDest ? (
+                    <div className="text-[10px] text-amber-200/85">
+                      Freeport Black Market: contraband legal at dock; patrols still scan in flight.
+                    </div>
+                  ) : null}
                 </div>
 
                 {/* Visited Station Arbitrage Comparisons */}
@@ -2252,6 +2333,7 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                           <span className="truncate">
                             Buy {arb.commodityName} {arb.partnerPrice.toFixed(1)} Cr @{' '}
                             {arb.partnerSystemName}
+                            {arb.localLegality === 'contraband' ? ' [CONTRABAND]' : ''}
                           </span>
                           <span className="shrink-0 font-bold text-emerald-300">
                             +{arb.profitPerTon.toFixed(1)} Cr/t
@@ -2266,6 +2348,7 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                           <span className="truncate">
                             {arb.commodityName} {arb.localPrice.toFixed(1)} → Sell{' '}
                             {arb.partnerSystemName} {arb.partnerPrice.toFixed(1)}
+                            {arb.localLegality === 'contraband' ? ' [CONTRABAND]' : ''}
                           </span>
                           <span className="shrink-0 font-bold text-amber-300">
                             +{arb.profitPerTon.toFixed(1)} Cr/t
@@ -2301,8 +2384,15 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                           }`}
                         >
                           <div className="min-w-0">
-                            <div className="font-semibold truncate">
-                              {quote.name} ({quote.quantity}t)
+                            <div className="font-semibold truncate flex items-center gap-1.5">
+                              <span>
+                                {quote.name} ({quote.quantity}t)
+                              </span>
+                              {quote.legality === 'contraband' && (
+                                <span className="rounded px-1 py-0.5 bg-rose-500/20 border border-rose-400/50 text-[9px] text-rose-200 uppercase">
+                                  BANNED
+                                </span>
+                              )}
                             </div>
                             <div className="text-[10px] text-slate-400">
                               {quote.avgCost !== null

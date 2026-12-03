@@ -81,6 +81,9 @@ import {
   sanitizeShipCustomName,
 } from './identity';
 import {
+  BASE_COMMODITIES,
+  COMMODITY_CATEGORIES,
+  SMUGGLING_BALANCE_CONFIG,
   createInitialTradingState,
   createStationMarket,
   buyCommodity,
@@ -92,13 +95,26 @@ import {
   purchasePulseLaserMk2,
   purchaseShieldBooster,
   purchaseFuelScoop,
+  applyBountyHeatDecay,
   applyEmergencyDistressJump,
+  applyHyperspaceHeatDecay,
+  applyPatrolCrimePenalty,
+  clampBountyHeat,
   collectSalvageOre,
+  computePatrolScanFine,
+  computeRouteLegalRisk,
   computeTradeMemoryAdvice,
+  clearBountyHeatAtStation,
+  getBountyHeatStatus,
   getCargoUsed,
   getCargoUpgradeCost,
+  getCommodityLegality,
+  getContrabandInCargo,
+  getInFlightPatrolContraband,
   getSystemTradeHints,
+  isFreeportStation,
   recordVisitedMarket,
+  resolvePatrolScanAction,
   INITIAL_CREDITS,
   INITIAL_FUEL_LY,
   CARGO_UPGRADE_INCREMENT,
@@ -185,6 +201,7 @@ import {
 } from './trading';
 import {
   CANONICAL_FACTIONS,
+  createInitialFactionHostility,
   getApproachCommsHail,
   getFactionStanding,
   getStationArchetypeLabel,
@@ -212,12 +229,41 @@ import {
 } from './mapViewport';
 import {
   PATROL_DESTRUCTION_REP_PENALTY,
+  PATROL_SCAN_TRIGGER_RANGE_M,
   buildPatrolVesselName,
+  evaluateIllegalCanisterScoop,
+  evaluatePatrolCanisterInterception,
+  evaluatePatrolScanTrigger,
   evaluateSecurityPatrolSpawn,
   getFactionPatrolRoster,
+  getPatrolScanTriggerProbability,
   getPatrolSpawnConfig,
   getPatrolWingOffset,
+  isNewPilotProtected,
 } from './patrols';
+import {
+  DEFAULT_STATION_STRUCTURE_ID,
+  STATION_STRUCTURES,
+  getStationServices,
+  getStationStructureSpec,
+  hasStationService,
+  resolveStationStructureId,
+} from './stationServices';
+import {
+  buildContractsBoardView,
+  buildMarketExchangeView,
+  buildOutfittingView,
+  buildRefuelRepairView,
+  buildSecurityClearanceView,
+  buildShipyardCardsView,
+  buildStatusPanelView,
+  deriveConcourseTabs,
+} from './concourseView';
+import type { FactionName, ServiceId, StationArchetype } from './types';
+import {
+  measureScanOutcomesForCargo,
+  measureSmugglingBalance,
+} from './smugglingMetrics';
 import {
   COMMERCIAL_DESTRUCTION_REP_PENALTY,
   buildCommercialVesselIdentity,
@@ -1036,7 +1082,7 @@ test('getSystemTradeHints surfaces best exports, high demand, and cargo profit/l
 
   const laveHints = getSystemTradeHints(lave);
   assert.deepEqual(
-    laveHints.bestExports.map((e) => e.id),
+    laveHints.bestExports.slice(0, 2).map((e) => e.id),
     ['food', 'textiles']
   );
   assert.deepEqual(
@@ -1923,7 +1969,9 @@ test('faction signature contracts tailor boards per faction and Veil anomaly sur
   const corellianHaul = corellianBoard.find((c) => c.type === 'haulage')!;
   assert.equal(corellianHaul.signatureTag, 'Bloc Trade Charter');
   assert.ok(
-    corellianHaul.commodityId === 'luxury_goods' || corellianHaul.commodityId === 'computers'
+    corellianHaul.commodityId === 'elysian_vintages' ||
+      corellianHaul.commodityId === 'luxury_goods' ||
+      corellianHaul.commodityId === 'computers'
   );
 
   // Reach Federation frontier recon & marshal warrant
@@ -2356,6 +2404,8 @@ test('NEXUS 1.0 selectors expose live ship, cargo, navigation, and masked 64-sys
     },
     alertMessage: null,
     activeContracts: [],
+    bountyHeat: 0,
+    patrolScanHail: null,
   };
 
   const farTarget = sector[sector.length - 1];
@@ -2423,7 +2473,7 @@ test('NEXUS 1.0 selectors expose live ship, cargo, navigation, and masked 64-sys
   const laveEntry = db.systems.find((s) => s.id === lave.id)!;
   assert.equal(laveEntry.discovered, true);
   assert.equal(laveEntry.anomalyMasked, false);
-  assert.ok(laveEntry.marketQuotes && laveEntry.marketQuotes.length === 7);
+  assert.ok(laveEntry.marketQuotes && laveEntry.marketQuotes.length === BASE_COMMODITIES.length);
 
   const unvisitedEntry = db.systems.find((s) => s.id !== lave.id)!;
   assert.equal(unvisitedEntry.discovered, false);
@@ -2573,9 +2623,9 @@ test('versioned save pipeline loads v1, runs v1->v2 migration, preserves too-new
     return { mem, storage };
   };
 
-  assert.equal(CURRENT_SAVE_VERSION, 1);
+  assert.equal(CURRENT_SAVE_VERSION, 2);
 
-  // 1. A v1 save loads cleanly via loadGameResultFromStorage & loadGameFromStorage
+  // 1. A current v2 save loads cleanly via loadGameResultFromStorage & loadGameFromStorage
   {
     const { mem, storage } = makeMemStorage();
     const initial = {
@@ -2585,6 +2635,10 @@ test('versioned save pipeline loads v1, runs v1->v2 migration, preserves too-new
       factionReputation: {
         'The Terran Directorate': 45,
       },
+      factionHostility: {
+        'The Veil': 18,
+      },
+      careerFlightSec: 420,
     };
     saveGameToStorage(initial, leesti, storage);
 
@@ -2594,6 +2648,8 @@ test('versioned save pipeline loads v1, runs v1->v2 migration, preserves too-new
     assert.equal(result.system.id, leesti.id);
     assert.equal(result.trading.cargo.food, 3);
     assert.equal(result.trading.factionReputation?.['The Terran Directorate'], 45);
+    assert.equal(result.trading.factionHostility?.['The Veil'], 18);
+    assert.equal(result.trading.careerFlightSec, 420);
     assert.equal(mem.has(SAVE_BACKUP_STORAGE_KEY), false);
 
     const compat = loadGameFromStorage(sector, storage);
@@ -2601,7 +2657,41 @@ test('versioned save pipeline loads v1, runs v1->v2 migration, preserves too-new
     assert.equal(compat.trading.credits, 312.5);
   }
 
-  // 2. Simulated v1 -> v2 migration works end-to-end without changing CURRENT_SAVE_VERSION
+  // 2. Old v1 save fixture (lacking factionHostility / careerFlightSec / bountyHeat) migrates cleanly to v2
+  {
+    const { mem, storage } = makeMemStorage();
+    const oldV1Save = {
+      version: 1,
+      savedAt: 1700000000000,
+      sectorSeed: 1984,
+      credits: 480,
+      cargoCapacity: 20,
+      cargo: { minerals: 5 },
+      avgCostBasis: { minerals: 24 },
+      fuel: 6.5,
+      maxFuel: 7.0,
+      hull: 90,
+      maxHull: 100,
+      upgrades: { cargoBayTier: 0, pulseLaserMk2: false, shieldBooster: false, fuelScoop: false },
+      systemId: leesti.id,
+      systemCoords: { x: leesti.x, y: leesti.y },
+    };
+    mem.set(SAVE_STORAGE_KEY, JSON.stringify(oldV1Save));
+
+    const migratedV1 = loadGameResultFromStorage(sector, storage);
+    assert.equal(migratedV1.status, 'ok');
+    assert.equal(migratedV1.migratedFromVersion, 1);
+    assert.equal(migratedV1.trading.credits, 480);
+    assert.equal(migratedV1.trading.cargo.minerals, 5);
+    assert.equal(migratedV1.trading.bountyHeat, 0);
+    assert.deepEqual(migratedV1.trading.factionHostility, createInitialFactionHostility());
+    assert.equal(
+      migratedV1.trading.careerFlightSec,
+      SMUGGLING_BALANCE_CONFIG.scan.newPilotGraceSec
+    );
+  }
+
+  // 2b. Simulated v2 -> v3 migration works end-to-end without changing CURRENT_SAVE_VERSION
   {
     const { storage } = makeMemStorage();
     const initial = {
@@ -2611,26 +2701,26 @@ test('versioned save pipeline loads v1, runs v1->v2 migration, preserves too-new
     saveGameToStorage(initial, lave, storage);
 
     const testMigrations = {
-      1: (v1: Record<string, unknown>) => ({
-        ...v1,
-        version: 2,
-        credits: (v1.credits as number) + 150,
+      2: (v2: Record<string, unknown>) => ({
+        ...v2,
+        version: 3,
+        credits: (v2.credits as number) + 150,
         systemId: leesti.id,
         systemCoords: { x: leesti.x, y: leesti.y },
       }),
     };
 
     const migrated = loadGameResultFromStorage(sector, storage, {
-      targetVersion: 2,
+      targetVersion: 3,
       migrations: testMigrations,
     });
     assert.equal(migrated.status, 'ok');
-    assert.equal(migrated.migratedFromVersion, 1);
+    assert.equal(migrated.migratedFromVersion, 2);
     assert.equal(migrated.trading.credits, 400);
     assert.equal(migrated.system.id, leesti.id);
 
     const compatMigrated = loadGameFromStorage(sector, storage, {
-      targetVersion: 2,
+      targetVersion: 3,
       migrations: testMigrations,
     });
     assert.ok(compatMigrated);
@@ -2887,6 +2977,8 @@ test('NEXUS overview reports live flight/autopilot statuses and selectNexusLiveA
     },
     alertMessage: null,
     activeContracts: [],
+    bountyHeat: 0,
+    patrolScanHail: null,
   };
 
   // Nominal open flight returns null alert and LIVE COURSE status
@@ -3665,6 +3757,8 @@ test('Custom Captain Name and Ship Name persist through saves, ship upgrades, an
     },
     alertMessage: null,
     activeContracts: [],
+    bountyHeat: 0,
+    patrolScanHail: null,
   };
 
   const overview = selectNexusOverview({
@@ -3686,6 +3780,1206 @@ test('Custom Captain Name and Ship Name persist through saves, ship upgrades, an
   assert.equal(shipDetails.identification.shipName, 'Cobra Mk III');
   assert.equal(shipDetails.identification.captainName, 'Soren Mercer');
 });
+
+test('17-commodity roster, economy specialization, faction specialties, and per-faction legality work accurately', () => {
+  assert.equal(BASE_COMMODITIES.length, 17);
+  assert.deepEqual([...COMMODITY_CATEGORIES], [
+    'Provisions',
+    'Materials',
+    'Industrial',
+    'High-Tech & Luxuries',
+    'Contraband',
+  ]);
+  for (const cat of COMMODITY_CATEGORIES) {
+    assert.ok(
+      BASE_COMMODITIES.some((c) => c.category === cat),
+      `Expected commodities in category ${cat}`
+    );
+  }
+
+  // Per-faction legality matrix
+  assert.equal(getCommodityLegality('narcotics', 'The Terran Directorate', 'coriolis'), 'contraband');
+  assert.equal(getCommodityLegality('narcotics', 'The Unaligned', 'freeport'), 'legal');
+  assert.equal(getCommodityLegality('narcotics', 'The Terran Directorate', 'freeport'), 'legal');
+  assert.equal(getCommodityLegality('veil_resonators', 'The Veil', 'torus'), 'legal');
+  assert.equal(
+    getCommodityLegality('veil_resonators', 'The Terran Directorate', 'coriolis'),
+    'contraband'
+  );
+  assert.equal(
+    getCommodityLegality('veil_resonators', 'The Reach Federation', 'coriolis'),
+    'contraband'
+  );
+  assert.equal(
+    getCommodityLegality('volatile_isotopes', 'The Elysian Commonwealth', 'biosphere'),
+    'contraband'
+  );
+  assert.equal(
+    getCommodityLegality('volatile_isotopes', 'The Auroran Assembly', 'refinery'),
+    'legal'
+  );
+  assert.equal(getCommodityLegality('encrypted_ai_cores', 'The Veil', 'torus'), 'legal');
+  assert.equal(
+    getCommodityLegality('encrypted_ai_cores', 'The Corellian Bloc', 'coriolis'),
+    'contraband'
+  );
+
+  // Faction specialty discounts & premiums
+  const elysianMarket = createStationMarket({
+    index: 4,
+    economy: 'Rich Agricultural',
+    techLevel: 7,
+    faction: 'The Elysian Commonwealth',
+    stationArchetype: 'biosphere',
+  });
+  const corellianMarket = createStationMarket({
+    index: 4,
+    economy: 'Rich Agricultural',
+    techLevel: 7,
+    faction: 'The Corellian Bloc',
+    stationArchetype: 'coriolis',
+  });
+  const elysianVintages = elysianMarket.find((m) => m.id === 'elysian_vintages')!;
+  const corellianVintages = corellianMarket.find((m) => m.id === 'elysian_vintages')!;
+  assert.ok(
+    elysianVintages.price < corellianVintages.price,
+    'Elysian Vintages should be cheaper in Elysian space than in Corellian premium demand space'
+  );
+  assert.equal(elysianVintages.specialtyNote, 'Elysian Reserve Export');
+
+  // Lawful stations stock 0 contraband & block buy/sell; Freeports stock all 17 and allow black-market trade
+  const sector = generateGalaxySector(1984);
+  const lawfulSys = sector.find((s) => !isFreeportStation(s) && s.faction === 'The Terran Directorate')!;
+  const freeportSys = sector.find((s) => isFreeportStation(s))!;
+  assert.ok(lawfulSys && freeportSys);
+
+  const lawfulMarket = createStationMarket(lawfulSys, 1);
+  assert.equal(lawfulMarket.length, 17);
+  assert.equal(lawfulMarket.find((m) => m.id === 'narcotics')!.stock, 0);
+  assert.equal(lawfulMarket.find((m) => m.id === 'narcotics')!.legality, 'contraband');
+
+  const freeportMarket = createStationMarket(freeportSys, 1);
+  assert.equal(freeportMarket.length, 17);
+  assert.ok(freeportMarket.find((m) => m.id === 'narcotics')!.stock >= 2);
+  assert.equal(freeportMarket.find((m) => m.id === 'narcotics')!.legality, 'legal');
+
+  const lawfulState = { ...createInitialTradingState(lawfulSys), credits: 2000 };
+  const blockedBuy = buyCommodity(lawfulState, 'narcotics', 1);
+  assert.equal(blockedBuy.ok, false);
+  assert.ok(blockedBuy.error?.includes('contraband'));
+
+  const blockedSell = sellCommodity({ ...lawfulState, cargo: { narcotics: 2 } }, 'narcotics', 1);
+  assert.equal(blockedSell.ok, false);
+  assert.ok(blockedSell.error?.includes('Freeport'));
+
+  let freeportState = { ...createInitialTradingState(freeportSys), credits: 2000 };
+  const boughtNarc = buyCommodity(freeportState, 'narcotics', 2);
+  assert.equal(boughtNarc.ok, true);
+  assert.equal(boughtNarc.state.cargo.narcotics, 2);
+  freeportState = boughtNarc.state;
+
+  const soldNarc = sellCommodity(freeportState, 'narcotics', 1);
+  assert.equal(soldNarc.ok, true);
+  assert.equal(soldNarc.state.cargo.narcotics, 1);
+});
+
+test('patrol cargo scans trigger fairly, resolve all 4 hail options, and bounty heat clears + persists', () => {
+  const sector = generateGalaxySector(1984);
+  const directorateSys = sector.find(
+    (s) => s.faction === 'The Terran Directorate' && s.securityLevel !== 'Anarchy'
+  )!;
+
+  // Scan trigger guards & probability scaling
+  assert.equal(getPatrolScanTriggerProbability('Anarchy', 80, true), 0);
+  assert.ok(
+    getPatrolScanTriggerProbability('High Security', 50, true) >
+      getPatrolScanTriggerProbability('Low Security', 0, false)
+  );
+  assert.equal(
+    evaluatePatrolScanTrigger({
+      securityLevel: 'High Security',
+      bountyHeat: 20,
+      hasContraband: true,
+      distanceMeters: PATROL_SCAN_TRIGGER_RANGE_M + 200,
+      scanCooldownRemainingSec: 0,
+      activeHailPresent: false,
+      isDocked: false,
+      autoDockActive: false,
+      isHyperspacing: false,
+      randomRoll: 0,
+    }).shouldTrigger,
+    false
+  );
+  assert.equal(
+    evaluatePatrolScanTrigger({
+      securityLevel: 'High Security',
+      bountyHeat: 20,
+      hasContraband: true,
+      distanceMeters: 1200,
+      scanCooldownRemainingSec: 15,
+      activeHailPresent: false,
+      isDocked: false,
+      autoDockActive: false,
+      isHyperspacing: false,
+      randomRoll: 0,
+    }).shouldTrigger,
+    false
+  );
+  assert.equal(
+    evaluatePatrolScanTrigger({
+      securityLevel: 'High Security',
+      bountyHeat: 20,
+      hasContraband: true,
+      distanceMeters: 1200,
+      scanCooldownRemainingSec: 0,
+      activeHailPresent: false,
+      isDocked: false,
+      autoDockActive: false,
+      isHyperspacing: false,
+      randomRoll: 0.1,
+    }).shouldTrigger,
+    true
+  );
+
+  // Contraband detection under target faction
+  const smugglerState: TradingState = {
+    ...createInitialTradingState(directorateSys),
+    credits: 1200,
+    cargo: { food: 4, narcotics: 3, veil_resonators: 2 },
+    avgCostBasis: { food: 16, narcotics: 140, veil_resonators: 160 },
+    bountyHeat: 15,
+  };
+  const flaggedDirectorate = getContrabandInCargo(smugglerState.cargo, 'The Terran Directorate');
+  assert.equal(flaggedDirectorate.length, 2);
+  const flaggedVeil = getContrabandInCargo(smugglerState.cargo, 'The Veil');
+  assert.equal(flaggedVeil.length, 1);
+  assert.equal(flaggedVeil[0].commodityId, 'narcotics');
+
+  // 1. Comply with contraband -> confiscates banned cargo, keeps legal food, fines, adds heat, reduces rep
+  const complied = resolvePatrolScanAction(
+    smugglerState,
+    'comply',
+    'The Terran Directorate',
+    'High Security'
+  );
+  assert.equal(complied.ok, true);
+  assert.equal(complied.hostile, false);
+  assert.equal(complied.confiscatedTons, 5);
+  assert.ok(complied.finePaid > 0);
+  assert.ok(complied.heatDelta > 0);
+  assert.equal(complied.state.cargo.food, 4);
+  assert.equal(complied.state.cargo.narcotics, undefined);
+  assert.equal(complied.state.cargo.veil_resonators, undefined);
+
+  // 2. Comply clean with 0 heat -> rewards +1 rep
+  const cleanState: TradingState = {
+    ...createInitialTradingState(directorateSys),
+    cargo: { food: 5 },
+    bountyHeat: 0,
+  };
+  const cleanComply = resolvePatrolScanAction(
+    cleanState,
+    'comply',
+    'The Terran Directorate',
+    'High Security'
+  );
+  assert.equal(cleanComply.ok, true);
+  assert.equal(cleanComply.finePaid, 0);
+  assert.equal(cleanComply.factionRepDelta, 1);
+
+  // 3. Dump -> jettisons contraband cleanly with +8 heat, no fine, non-hostile
+  const dumped = resolvePatrolScanAction(
+    smugglerState,
+    'dump',
+    'The Terran Directorate',
+    'High Security'
+  );
+  assert.equal(dumped.ok, true);
+  assert.equal(dumped.hostile, false);
+  assert.equal(dumped.finePaid, 0);
+  assert.equal(dumped.dumpedItems.length, 2);
+  assert.equal(dumped.state.cargo.food, 4);
+  assert.equal(dumped.state.cargo.narcotics, undefined);
+  assert.equal(dumped.state.bountyHeat, 23);
+
+  // 4. Pay fine -> keeps contraband, pays fine, does NOT reduce contraband heat; fails cleanly if short on credits
+  const shortFine = resolvePatrolScanAction(
+    { ...smugglerState, credits: 10 },
+    'pay_fine',
+    'The Terran Directorate',
+    'High Security'
+  );
+  assert.equal(shortFine.ok, false);
+
+  const paidFine = resolvePatrolScanAction(
+    smugglerState,
+    'pay_fine',
+    'The Terran Directorate',
+    'High Security'
+  );
+  assert.equal(paidFine.ok, true);
+  assert.equal(paidFine.hostile, false);
+  assert.ok(paidFine.finePaid > 0);
+  assert.equal(paidFine.state.cargo.narcotics, 3);
+  assert.equal(paidFine.heatDelta, 0);
+  assert.equal(paidFine.state.bountyHeat, 15);
+
+  // 5. Run -> turns patrol hostile, keeps cargo, spikes heat (+28), adds hostility (+16), penalizes faction rep (-8)
+  const ran = resolvePatrolScanAction(
+    {
+      ...smugglerState,
+      factionReputation: { ...smugglerState.factionReputation, 'The Terran Directorate': 20 },
+    },
+    'run',
+    'The Terran Directorate',
+    'High Security'
+  );
+  assert.equal(ran.ok, true);
+  assert.equal(ran.hostile, true);
+  assert.equal(ran.state.cargo.narcotics, 3);
+  assert.equal(ran.state.bountyHeat, 43);
+  assert.equal(ran.state.factionReputation?.['The Terran Directorate'], 12);
+  assert.equal(ran.state.factionHostility?.['The Terran Directorate'], 16);
+
+  // Station heat settlement is cheaper at Freeport than at lawful station
+  const hotState: TradingState = { ...smugglerState, bountyHeat: 50, credits: 5000 };
+  const freeportStatus = getBountyHeatStatus(50, true);
+  const lawfulStatus = getBountyHeatStatus(50, false);
+  assert.equal(lawfulStatus.label, 'Wanted');
+  assert.ok(freeportStatus.clearanceCost < lawfulStatus.clearanceCost);
+
+  const scrubbed = clearBountyHeatAtStation(hotState, {
+    faction: 'The Unaligned',
+    stationArchetype: 'freeport',
+  });
+  assert.equal(scrubbed.ok, true);
+  assert.equal(scrubbed.cost, freeportStatus.clearanceCost);
+  assert.equal(scrubbed.state.bountyHeat, 0);
+
+  // Route legal risk estimator
+  const riskDirectorate = computeRouteLegalRisk(
+    {
+      faction: 'The Terran Directorate',
+      stationArchetype: 'coriolis',
+      securityLevel: 'High Security',
+    },
+    { narcotics: 3 },
+    40
+  );
+  assert.equal(riskDirectorate.riskTier, 'Severe');
+  assert.equal(riskDirectorate.bannedHeldItems.length, 1);
+  assert.ok(riskDirectorate.estimatedFineCr > 0);
+
+  const riskFreeport = computeRouteLegalRisk(
+    {
+      faction: 'The Unaligned',
+      stationArchetype: 'freeport',
+      securityLevel: 'Anarchy',
+    },
+    { narcotics: 3 },
+    0
+  );
+  assert.equal(riskFreeport.isFreeportDest, true);
+  assert.equal(riskFreeport.bannedHeldItems.length, 0);
+  assert.equal(riskFreeport.riskTier, 'Low');
+
+  // Save/load round-trip preserves bountyHeat and legacy v1 save defaults to 0 after migration
+  const mem = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => mem.get(k) ?? null,
+    setItem: (k, v) => {
+      mem.set(k, v);
+    },
+    removeItem: (k) => {
+      mem.delete(k);
+    },
+  };
+  saveGameToStorage({ ...smugglerState, bountyHeat: 64 }, directorateSys, mockStorage);
+  const loadedHot = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(loadedHot.trading.bountyHeat, 64);
+
+  const rawJson = JSON.parse(mem.get(SAVE_STORAGE_KEY)!) as Record<string, unknown>;
+  rawJson.version = 1;
+  delete rawJson.bountyHeat;
+  delete rawJson.factionHostility;
+  delete rawJson.careerFlightSec;
+  mem.set(SAVE_STORAGE_KEY, JSON.stringify(rawJson));
+  const legacyLoaded = loadGameFromStorage(sector, mockStorage)!;
+  assert.equal(legacyLoaded.trading.bountyHeat, 0);
+  assert.deepEqual(legacyLoaded.trading.factionHostility, createInitialFactionHostility());
+});
+
+test('bounty heat increase, clean comply reduction, progressive clearing, passive decay, and faction-scaled effects', () => {
+  const sector = generateGalaxySector(1984);
+  const veilSys = sector.find(
+    (s) => s.faction === 'The Veil' && s.securityLevel !== 'Anarchy'
+  )!;
+  const corellianSys = sector.find(
+    (s) => s.faction === 'The Corellian Bloc' && s.securityLevel !== 'Anarchy'
+  )!;
+
+  // 1. Clamping bounds (0..100)
+  assert.equal(clampBountyHeat(-5), 0);
+  assert.equal(clampBountyHeat(37.6), 38);
+  assert.equal(clampBountyHeat(150), 100);
+  assert.equal(clampBountyHeat(Number.NaN), 0);
+
+  // 2. Clean-cargo run adds +20 heat (runCleanHeatGain), +16 hostility, and clamps at 100
+  const cleanHoldState: TradingState = {
+    ...createInitialTradingState(veilSys),
+    credits: 5000,
+    cargo: { food: 4 },
+    bountyHeat: 0,
+  };
+  const cleanVeilRun = resolvePatrolScanAction(
+    cleanHoldState,
+    'run',
+    'The Veil',
+    'Medium Security'
+  );
+  assert.equal(cleanVeilRun.ok, true);
+  assert.equal(cleanVeilRun.hostile, true);
+  assert.equal(cleanVeilRun.heatDelta, SMUGGLING_BALANCE_CONFIG.heat.runCleanHeatGain);
+  assert.equal(cleanVeilRun.state.bountyHeat, 20);
+  assert.equal(
+    cleanVeilRun.state.factionHostility?.['The Veil'],
+    SMUGGLING_BALANCE_CONFIG.reputationAndHostility.runHostilityGain
+  );
+
+  const cappedRun = resolvePatrolScanAction(
+    { ...cleanHoldState, bountyHeat: 88 },
+    'run',
+    'The Veil',
+    'Medium Security'
+  );
+  assert.equal(cappedRun.state.bountyHeat, 100);
+  assert.equal(cappedRun.heatDelta, 12);
+
+  // 3. Unpaid-fine penalty (+8 extra heat) when complying with contraband at 0 credits
+  const brokeSmuggler: TradingState = {
+    ...cleanHoldState,
+    credits: 0,
+    cargo: { narcotics: 2 },
+    bountyHeat: 0,
+  };
+  const brokeComply = resolvePatrolScanAction(
+    brokeSmuggler,
+    'comply',
+    'The Terran Directorate',
+    'Medium Security'
+  );
+  assert.equal(brokeComply.finePaid, 0);
+  assert.equal(
+    brokeComply.heatDelta,
+    SMUGGLING_BALANCE_CONFIG.heat.complyContrabandHeatGain +
+      SMUGGLING_BALANCE_CONFIG.heat.complyUnpaidFineExtraHeat
+  );
+  assert.equal(brokeComply.state.bountyHeat, 10);
+
+  // 4. Clean-cargo comply with existing bountyHeat > 0 settles warrant fine and reduces heat by 18
+  const wantedCleanState: TradingState = {
+    ...cleanHoldState,
+    credits: 1000,
+    cargo: { food: 2 },
+    bountyHeat: 40,
+  };
+  const expectedCoopWarrant = computePatrolScanFine([], 40, 'High Security').cooperationFineCr;
+  assert.equal(expectedCoopWarrant, 391.5);
+  const warrantComply = resolvePatrolScanAction(
+    wantedCleanState,
+    'comply',
+    'The Terran Directorate',
+    'High Security'
+  );
+  assert.equal(warrantComply.ok, true);
+  assert.equal(warrantComply.finePaid, expectedCoopWarrant);
+  assert.equal(warrantComply.heatDelta, -SMUGGLING_BALANCE_CONFIG.heat.complyCleanWarrantReduction);
+  assert.equal(warrantComply.state.bountyHeat, 22);
+  assert.equal(warrantComply.state.credits, 608.5);
+
+  const lowHeatComply = resolvePatrolScanAction(
+    { ...wantedCleanState, bountyHeat: 10 },
+    'comply',
+    'The Corellian Bloc',
+    'Medium Security'
+  );
+  assert.equal(lowHeatComply.heatDelta, -10);
+  assert.equal(lowHeatComply.state.bountyHeat, 0);
+
+  // 5. Progressive station warrant clearance scales meaningfully with high heat & relieves hostility
+  assert.equal(getBountyHeatStatus(3, false).clearanceCost, 119);
+  assert.equal(getBountyHeatStatus(3, true).clearanceCost, 86);
+  const highHeatLawful = getBountyHeatStatus(60, false).clearanceCost;
+  const highHeatFreeport = getBountyHeatStatus(60, true).clearanceCost;
+  assert.equal(highHeatLawful, 3690);
+  assert.equal(highHeatFreeport, 2657);
+  assert.ok(highHeatLawful > 2000 && highHeatFreeport > 1500);
+
+  const lawfulCleared = clearBountyHeatAtStation(
+    {
+      ...cleanHoldState,
+      credits: 4000,
+      bountyHeat: 60,
+      factionHostility: { 'The Corellian Bloc': 35 },
+    },
+    { faction: 'The Corellian Bloc', stationArchetype: 'coriolis' }
+  );
+  assert.equal(lawfulCleared.ok, true);
+  assert.equal(lawfulCleared.cost, highHeatLawful);
+  assert.equal(lawfulCleared.state.bountyHeat, 0);
+  assert.equal(lawfulCleared.state.credits, 4000 - highHeatLawful);
+  assert.equal(
+    lawfulCleared.state.factionHostility?.['The Corellian Bloc'],
+    35 - SMUGGLING_BALANCE_CONFIG.clearance.lawfulHostilityRelief
+  );
+
+  const lawfulShort = clearBountyHeatAtStation(
+    { ...cleanHoldState, credits: 500, bountyHeat: 60 },
+    { faction: 'The Corellian Bloc', stationArchetype: 'coriolis' }
+  );
+  assert.equal(lawfulShort.ok, false);
+  assert.equal(lawfulShort.cost, highHeatLawful);
+  assert.equal(lawfulShort.state.bountyHeat, 60);
+
+  const zeroHeatClear = clearBountyHeatAtStation(
+    { ...cleanHoldState, credits: 500, bountyHeat: 0 },
+    { faction: 'The Corellian Bloc', stationArchetype: 'coriolis' }
+  );
+  assert.equal(zeroHeatClear.ok, false);
+  assert.equal(zeroHeatClear.cost, 0);
+
+  // 6. Global heat + faction standing/hostility scaling:
+  // Running from The Veil raises global bountyHeat (so Corellian patrols react) AND raises Veil hostility,
+  // making Veil space hotter than Corellian space.
+  const veilHeat = cleanVeilRun.state.bountyHeat; // 20
+  const hotWithVeilState = cleanVeilRun.state;
+  assert.ok(
+    getPatrolScanTriggerProbability('High Security', veilHeat, false) >
+      getPatrolScanTriggerProbability('High Security', 0, false)
+  );
+  assert.ok(computePatrolScanFine([], veilHeat, 'High Security').estimatedFineCr > 0);
+
+  const baseCorellianRisk = computeRouteLegalRisk(
+    {
+      faction: 'The Corellian Bloc',
+      stationArchetype: 'coriolis',
+      securityLevel: 'High Security',
+    },
+    { food: 4 },
+    0
+  );
+  const hotCorellianRisk = computeRouteLegalRisk(
+    {
+      faction: 'The Corellian Bloc',
+      stationArchetype: 'coriolis',
+      securityLevel: 'High Security',
+    },
+    { food: 4 },
+    veilHeat,
+    undefined,
+    hotWithVeilState
+  );
+  const hotVeilRisk = computeRouteLegalRisk(
+    {
+      faction: 'The Veil',
+      stationArchetype: 'torus',
+      securityLevel: 'High Security',
+    },
+    { food: 4 },
+    veilHeat,
+    undefined,
+    hotWithVeilState
+  );
+  assert.ok(hotCorellianRisk.scanChancePct > baseCorellianRisk.scanChancePct);
+  assert.ok(hotCorellianRisk.estimatedFineCr > 0);
+  assert.equal(hotCorellianRisk.riskTier, 'Moderate');
+  assert.ok(
+    hotVeilRisk.scanChancePct > hotCorellianRisk.scanChancePct,
+    'Wronging The Veil should make Veil space hotter than Corellian space'
+  );
+  assert.ok(hotVeilRisk.estimatedFineCr > hotCorellianRisk.estimatedFineCr);
+
+  // 7. Bounty heat passive decay (flight, faster docked, hyperspace jump, distress jump, escape pod)
+  const flightDecay = applyBountyHeatDecay({ ...cleanHoldState, bountyHeat: 40 }, 120, 'flight');
+  assert.equal(flightDecay.heatDelta, -3);
+  assert.equal(flightDecay.state.bountyHeat, 37);
+
+  const dockedDecay = applyBountyHeatDecay({ ...cleanHoldState, bountyHeat: 40 }, 120, 'docked');
+  assert.equal(dockedDecay.heatDelta, -12);
+  assert.equal(dockedDecay.state.bountyHeat, 28);
+  assert.ok(Math.abs(dockedDecay.heatDelta) > Math.abs(flightDecay.heatDelta));
+
+  const jumpDecay = applyHyperspaceHeatDecay({ ...cleanHoldState, bountyHeat: 40 }, 1);
+  assert.equal(jumpDecay.heatDelta, -SMUGGLING_BALANCE_CONFIG.heatDecay.hyperspaceJumpFlat);
+  assert.equal(jumpDecay.state.bountyHeat, 34);
+
+  const hotDistress = applyEmergencyDistressJump(
+    { ...cleanHoldState, bountyHeat: 55, credits: 300 },
+    corellianSys
+  );
+  assert.equal(
+    hotDistress.state.bountyHeat,
+    55 - SMUGGLING_BALANCE_CONFIG.heatDecay.distressJumpFlat
+  );
+
+  const hotEject = applyEscapePodEjection({
+    ...cleanHoldState,
+    hull: 5,
+    cargo: { food: 4 },
+    bountyHeat: 55,
+  });
+  assert.equal(
+    hotEject.state.bountyHeat,
+    55 - SMUGGLING_BALANCE_CONFIG.heatDecay.escapePodFlat
+  );
+  assert.deepEqual(hotEject.state.cargo, {});
+});
+
+test('scan balance ensures non-dominant options, 1.5-2.5x net smuggling margin, and no contraband pay_fine heat reduction', () => {
+  const sector = generateGalaxySector(1984);
+  const highSecSys = sector.find(
+    (s) => s.securityLevel === 'High Security' && s.faction === 'The Elysian Commonwealth'
+  )!;
+  const lowSecSys = sector.find(
+    (s) => s.securityLevel === 'Low Security' && s.faction !== 'The Unaligned'
+  )!;
+
+  const sortByCost = <T extends { directCostCr: number }>(arr: T[]) =>
+    [...arr].sort((a, b) => a.directCostCr - b.directCostCr);
+
+  // 1. Comply wins on small/cheap contraband at low heat (and clean holds)
+  const complyWins = sortByCost(
+    measureScanOutcomesForCargo({
+      system: highSecSys,
+      patrolFaction: highSecSys.faction,
+      commodityId: 'volatile_isotopes',
+      commodityName: 'Volatile Isotopes',
+      quantity: 1,
+      buyPricePerTon: 55,
+      initialHeat: 0,
+    })
+  );
+  assert.equal(complyWins[0].choice, 'comply');
+
+  // 2. Dump wins when cargo is cheap or warrant fine/heat is high
+  const dumpWins = sortByCost(
+    measureScanOutcomesForCargo({
+      system: highSecSys,
+      patrolFaction: highSecSys.faction,
+      commodityId: 'volatile_isotopes',
+      commodityName: 'Volatile Isotopes',
+      quantity: 10,
+      buyPricePerTon: 55,
+      initialHeat: 60,
+    })
+  );
+  assert.equal(dumpWins[0].choice, 'dump');
+
+  // 3. Pay Fine wins when cargo is valuable, heat is low, and fine is lower than running/pursuit cost
+  const payWins = sortByCost(
+    measureScanOutcomesForCargo({
+      system: lowSecSys,
+      patrolFaction: lowSecSys.faction,
+      commodityId: 'forbidden_relics',
+      commodityName: 'Forbidden Relics',
+      quantity: 10,
+      buyPricePerTon: 185,
+      initialHeat: 0,
+      shipSpeedMps: 220,
+    })
+  );
+  assert.equal(payWins[0].choice, 'pay_fine');
+  assert.equal(payWins.find((o) => o.choice === 'pay_fine')!.heatDelta, 0);
+
+  // Paying a contraband fine must NEVER reduce existing bounty heat
+  const hotContrabandPay = resolvePatrolScanAction(
+    {
+      ...createInitialTradingState(lowSecSys),
+      credits: 10000,
+      cargo: { forbidden_relics: 10 },
+      bountyHeat: 32,
+    },
+    'pay_fine',
+    lowSecSys.faction,
+    lowSecSys.securityLevel
+  );
+  assert.equal(hotContrabandPay.ok, true);
+  assert.equal(hotContrabandPay.heatDelta, 0);
+  assert.equal(hotContrabandPay.state.bountyHeat, 32);
+
+  // 4. Run wins for a fast ship with low heat carrying valuable cargo in High Security
+  const runWins = sortByCost(
+    measureScanOutcomesForCargo({
+      system: highSecSys,
+      patrolFaction: highSecSys.faction,
+      commodityId: 'forbidden_relics',
+      commodityName: 'Forbidden Relics',
+      quantity: 20,
+      buyPricePerTon: 185,
+      initialHeat: 0,
+      shipSpeedMps: 255,
+    })
+  );
+  assert.equal(runWins[0].choice, 'run');
+
+  // 5. Net expected smuggling ratio across security tiers stays within 1.5x - 2.5x of best legal route
+  const snapshots = measureSmugglingBalance(1984, 20);
+  for (const snap of snapshots) {
+    assert.ok(
+      snap.flaggedContrabandSample.contrabandToLegalNetRatio >= 1.5 &&
+        snap.flaggedContrabandSample.contrabandToLegalNetRatio <= 2.5,
+      `${snap.securityLevel} ratio ${snap.flaggedContrabandSample.contrabandToLegalNetRatio}x outside 1.5-2.5x`
+    );
+  }
+
+  // 6. Scan probability is capped strictly below previous 0.95 cap and cleans are rare
+  assert.ok(SMUGGLING_BALANCE_CONFIG.scan.maxProbabilityCap < 0.95);
+  assert.equal(
+    getPatrolScanTriggerProbability('High Security', 100, true, { hostility: 100 }),
+    SMUGGLING_BALANCE_CONFIG.scan.maxProbabilityCap
+  );
+  assert.ok(getPatrolScanTriggerProbability('High Security', 0, false) <= 0.06);
+  assert.ok(getPatrolScanTriggerProbability('Medium Security', 0, false) <= 0.03);
+  assert.ok(getPatrolScanTriggerProbability('Low Security', 0, false) <= 0.02);
+
+  // 7. Timed-out auto-run when heat >= autoRunHeatThreshold adds 0 extra heat
+  const autoRunState: TradingState = {
+    ...createInitialTradingState(highSecSys),
+    cargo: { food: 4 },
+    bountyHeat: SMUGGLING_BALANCE_CONFIG.scan.autoRunHeatThreshold,
+  };
+  const timedOutAutoRun = resolvePatrolScanAction(
+    autoRunState,
+    'run',
+    highSecSys.faction,
+    highSecSys.securityLevel,
+    { timedOut: true }
+  );
+  assert.equal(timedOutAutoRun.ok, true);
+  assert.equal(timedOutAutoRun.hostile, true);
+  assert.equal(timedOutAutoRun.heatDelta, 0);
+  assert.equal(
+    timedOutAutoRun.state.bountyHeat,
+    SMUGGLING_BALANCE_CONFIG.scan.autoRunHeatThreshold
+  );
+});
+
+test('patrol cooldowns, injectable scan RNG, new-pilot protection, and patrol attack/destroy crime heat work cleanly', () => {
+  const sector = generateGalaxySector(1984);
+  const startSys = sector[0];
+
+  // Injectable deterministic RNG controls scan rolls cleanly
+  const triggerPass = evaluatePatrolScanTrigger({
+    securityLevel: 'High Security',
+    bountyHeat: 0,
+    hasContraband: true,
+    distanceMeters: 1200,
+    scanCooldownRemainingSec: 0,
+    patrolCooldownRemainingSec: 0,
+    systemCooldownRemainingSec: 0,
+    activeHailPresent: false,
+    isDocked: false,
+    autoDockActive: false,
+    isHyperspacing: false,
+    rng: () => 0.25,
+  });
+  assert.equal(triggerPass.shouldTrigger, true);
+  assert.equal(triggerPass.roll, 0.25);
+
+  const triggerFail = evaluatePatrolScanTrigger({
+    securityLevel: 'High Security',
+    bountyHeat: 0,
+    hasContraband: true,
+    distanceMeters: 1200,
+    scanCooldownRemainingSec: 0,
+    patrolCooldownRemainingSec: 0,
+    systemCooldownRemainingSec: 0,
+    activeHailPresent: false,
+    isDocked: false,
+    autoDockActive: false,
+    isHyperspacing: false,
+    rng: () => 0.9,
+  });
+  assert.equal(triggerFail.shouldTrigger, false);
+
+  // Per-patrol & per-system cooldown guards prevent scan snowballing
+  assert.equal(
+    evaluatePatrolScanTrigger({
+      securityLevel: 'High Security',
+      bountyHeat: 80,
+      hasContraband: true,
+      distanceMeters: 1200,
+      scanCooldownRemainingSec: 0,
+      patrolCooldownRemainingSec: 12,
+      systemCooldownRemainingSec: 0,
+      activeHailPresent: false,
+      isDocked: false,
+      autoDockActive: false,
+      isHyperspacing: false,
+      rng: () => 0,
+    }).shouldTrigger,
+    false
+  );
+  assert.equal(
+    evaluatePatrolScanTrigger({
+      securityLevel: 'High Security',
+      bountyHeat: 80,
+      hasContraband: true,
+      distanceMeters: 1200,
+      scanCooldownRemainingSec: 0,
+      patrolCooldownRemainingSec: 0,
+      systemCooldownRemainingSec: 5,
+      activeHailPresent: false,
+      isDocked: false,
+      autoDockActive: false,
+      isHyperspacing: false,
+      rng: () => 0,
+    }).shouldTrigger,
+    false
+  );
+
+  // New pilot grace period in sys-0 blocks scans for first minutes with 0 heat, expires after grace or any heat
+  assert.equal(isNewPilotProtected({ systemId: 'sys-0', careerFlightSec: 60, bountyHeat: 0 }), true);
+  assert.equal(isNewPilotProtected({ systemId: 'sys-0', careerFlightSec: 220, bountyHeat: 0 }), false);
+  assert.equal(isNewPilotProtected({ systemId: 'sys-0', careerFlightSec: 60, bountyHeat: 5 }), false);
+  assert.equal(isNewPilotProtected({ systemId: 'sys-1', careerFlightSec: 60, bountyHeat: 0 }), false);
+  assert.equal(
+    evaluatePatrolScanTrigger({
+      securityLevel: 'High Security',
+      bountyHeat: 0,
+      hasContraband: true,
+      distanceMeters: 1200,
+      scanCooldownRemainingSec: 0,
+      newPilotProtected: true,
+      activeHailPresent: false,
+      isDocked: false,
+      autoDockActive: false,
+      isHyperspacing: false,
+      rng: () => 0,
+    }).shouldTrigger,
+    false
+  );
+
+  // Consistent crime: attacking & destroying patrols adds heat, hostility, and standing penalties
+  const baseCareer: TradingState = {
+    ...createInitialTradingState(startSys),
+    factionReputation: { 'The Terran Directorate': 40 },
+    bountyHeat: 0,
+  };
+  const attacked = applyPatrolCrimePenalty(baseCareer, 'The Terran Directorate', 'attack');
+  assert.equal(attacked.heatDelta, SMUGGLING_BALANCE_CONFIG.heat.patrolAttackHeatGain);
+  assert.equal(attacked.state.bountyHeat, SMUGGLING_BALANCE_CONFIG.heat.patrolAttackHeatGain);
+  assert.equal(
+    attacked.hostilityDelta,
+    SMUGGLING_BALANCE_CONFIG.reputationAndHostility.patrolAttackHostilityGain
+  );
+  assert.equal(
+    attacked.state.factionReputation?.['The Terran Directorate'],
+    40 - SMUGGLING_BALANCE_CONFIG.reputationAndHostility.patrolAttackRepPenalty
+  );
+
+  const destroyed = applyPatrolCrimePenalty(attacked.state, 'The Terran Directorate', 'destroy');
+  assert.equal(destroyed.heatDelta, SMUGGLING_BALANCE_CONFIG.heat.patrolDestroyHeatGain);
+  assert.equal(destroyed.factionRepDelta, -PATROL_DESTRUCTION_REP_PENALTY);
+  assert.equal(
+    destroyed.state.bountyHeat,
+    SMUGGLING_BALANCE_CONFIG.heat.patrolAttackHeatGain +
+      SMUGGLING_BALANCE_CONFIG.heat.patrolDestroyHeatGain
+  );
+});
+
+test('Step 3 dump-then-scoop preserves illegal status, patrols confiscate dumped pods, and scooping near patrol triggers rescan', () => {
+  const sector = generateGalaxySector(1984);
+  const directorateSys = sector.find(
+    (s) => s.faction === 'The Terran Directorate' && s.securityLevel === 'High Security'
+  )!;
+  const startState = createInitialTradingState(directorateSys);
+
+  // 1. Scooping salvaged/dumped contraband preserves exact contraband commodity IDs (never laundered)
+  for (const illicitId of ['narcotics', 'munitions', 'veil_resonators', 'forbidden_relics', 'encrypted_ai_cores'] as const) {
+    const scooped = collectSalvageOre(startState, illicitId, 3, 0);
+    assert.equal(scooped.state.cargo[illicitId], 3);
+    assert.ok(
+      getInFlightPatrolContraband(scooped.state.cargo, 'The Terran Directorate').some(
+        (item) => item.commodityId === illicitId
+      ),
+      `${illicitId} must remain flagged as contraband in hold after scooping`
+    );
+  }
+
+  // 2. Dumped illegal canisters are intercepted and destroyed by nearby patrols after brief delay
+  const tooFresh = evaluatePatrolCanisterInterception({
+    canisterPos: { x: 100, y: 0, z: 0 },
+    isIllegal: true,
+    ageSec: 1.0,
+    patrolPos: { x: 500, y: 0, z: 0 },
+    patrolDestroyed: false,
+  });
+  assert.equal(tooFresh.shouldIntercept, false);
+
+  const intercepted = evaluatePatrolCanisterInterception({
+    canisterPos: { x: 100, y: 0, z: 0 },
+    isIllegal: true,
+    ageSec: 4.0,
+    patrolPos: { x: 1200, y: 0, z: 0 },
+    patrolDestroyed: false,
+  });
+  assert.equal(intercepted.shouldIntercept, true);
+
+  const legalOreIgnored = evaluatePatrolCanisterInterception({
+    canisterPos: { x: 100, y: 0, z: 0 },
+    isIllegal: false,
+    ageSec: 10.0,
+    patrolPos: { x: 500, y: 0, z: 0 },
+    patrolDestroyed: false,
+  });
+  assert.equal(legalOreIgnored.shouldIntercept, false);
+
+  // 3. Scooping illegal pod near a patrol triggers an immediate rescan; scooping far away does not
+  const nearRescan = evaluateIllegalCanisterScoop({
+    isIllegal: true,
+    playerPos: { x: 0, y: 0, z: 0 },
+    patrols: [{ id: 'pat-1', position: { x: 900, y: 0, z: 0 }, destroyed: false }],
+  });
+  assert.equal(nearRescan.shouldTriggerRescan, true);
+  assert.equal(nearRescan.witnessingPatrol?.id, 'pat-1');
+
+  const farScoop = evaluateIllegalCanisterScoop({
+    isIllegal: true,
+    playerPos: { x: 0, y: 0, z: 0 },
+    patrols: [{ id: 'pat-1', position: { x: 5200, y: 0, z: 0 }, destroyed: false }],
+  });
+  assert.equal(farScoop.shouldTriggerRescan, false);
+  assert.equal(farScoop.witnessingPatrol, null);
+});
+
+test('Phase 1 services registry resolves exact current services across all station archetypes and pre-refactor saves', () => {
+  // Only the existing main station structure type is defined right now
+  assert.deepEqual(Object.keys(STATION_STRUCTURES), ['orbital_station']);
+  const mainStructure = getStationStructureSpec();
+  assert.equal(mainStructure.id, DEFAULT_STATION_STRUCTURE_ID);
+  assert.equal(typeof mainStructure.label, 'string');
+  assert.ok(mainStructure.label.length > 0);
+  assert.equal(mainStructure.dockStyle, 'coriolis_bay');
+  assert.equal(mainStructure.meshVariant, 'archetype');
+  assert.ok(mainStructure.services.length === 8);
+
+  const lawfulServices: ServiceId[] = [
+    'market',
+    'contracts',
+    'shipyard',
+    'outfitting',
+    'refuel',
+    'repair',
+    'security',
+  ];
+  const freeportServices: ServiceId[] = [
+    'market',
+    'blackMarket',
+    'contracts',
+    'shipyard',
+    'outfitting',
+    'refuel',
+    'repair',
+    'security',
+  ];
+
+  const cases: ReadonlyArray<{
+    label: string;
+    archetype: StationArchetype;
+    faction: FactionName;
+    expected: ServiceId[];
+  }> = [
+    {
+      label: 'Coriolis Hub under Directorate',
+      archetype: 'coriolis',
+      faction: 'The Terran Directorate',
+      expected: lawfulServices,
+    },
+    {
+      label: 'Coriolis Hub under Corellian Bloc',
+      archetype: 'coriolis',
+      faction: 'The Corellian Bloc',
+      expected: lawfulServices,
+    },
+    {
+      label: 'Torus Citadel under The Veil',
+      archetype: 'torus',
+      faction: 'The Veil',
+      expected: lawfulServices,
+    },
+    {
+      label: 'Torus Citadel under Reach Federation',
+      archetype: 'torus',
+      faction: 'The Reach Federation',
+      expected: lawfulServices,
+    },
+    {
+      label: 'Orbital Refinery under Auroran Assembly',
+      archetype: 'refinery',
+      faction: 'The Auroran Assembly',
+      expected: lawfulServices,
+    },
+    {
+      label: 'Agrarian Biosphere under Elysian Commonwealth',
+      archetype: 'biosphere',
+      faction: 'The Elysian Commonwealth',
+      expected: lawfulServices,
+    },
+    {
+      label: 'Corsair Freeport under The Unaligned',
+      archetype: 'freeport',
+      faction: 'The Unaligned',
+      expected: freeportServices,
+    },
+    {
+      label: 'Coriolis-shaped waystation under The Unaligned still acts as Freeport',
+      archetype: 'coriolis',
+      faction: 'The Unaligned',
+      expected: freeportServices,
+    },
+    {
+      label: 'Explicit freeport archetype grants blackMarket regardless of faction tag',
+      archetype: 'freeport',
+      faction: 'The Corellian Bloc',
+      expected: freeportServices,
+    },
+  ];
+
+  for (const row of cases) {
+    const services = getStationServices(
+      { stationArchetype: row.archetype, faction: row.faction },
+      { stationArchetype: row.archetype, faction: row.faction }
+    );
+    assert.deepEqual(services, row.expected, row.label);
+    assert.equal(hasStationService(services, 'market'), true, row.label);
+    assert.equal(hasStationService(services, 'security'), true, row.label);
+    assert.equal(
+      hasStationService(services, 'blackMarket'),
+      isFreeportStation({ stationArchetype: row.archetype, faction: row.faction }),
+      row.label
+    );
+  }
+
+  // Verify every generated system across the 64-system sector resolves cleanly
+  const sector = generateGalaxySector(1984);
+  for (const sys of sector) {
+    const services = getStationServices(sys, sys);
+    assert.equal(resolveStationStructureId(sys), 'orbital_station');
+    assert.equal(hasStationService(services, 'blackMarket'), isFreeportStation(sys));
+    assert.equal(services.length, isFreeportStation(sys) ? 8 : 7);
+  }
+
+  // Verify pre-refactor saves (v1 and v2 without structureId) load unchanged and default structureId
+  const freeportSys = sector.find((s) => isFreeportStation(s))!;
+  const preRefactorV2Save = {
+    version: 2,
+    savedAt: 1700000000000,
+    sectorSeed: 1984,
+    credits: 850.5,
+    cargoCapacity: 20,
+    cargo: { food: 4, narcotics: 2 },
+    avgCostBasis: { food: 14, narcotics: 240 },
+    fuel: 6.5,
+    maxFuel: 7.0,
+    hull: 92,
+    maxHull: 100,
+    pirateKills: 3,
+    shipId: 'courier',
+    upgrades: { cargoBayTier: 0, pulseLaserMk2: false, shieldBooster: false, fuelScoop: false },
+    systemId: freeportSys.id,
+    systemCoords: { x: freeportSys.x, y: freeportSys.y },
+    bountyHeat: 18,
+  };
+  const restoredV2 = restoreSaveWithStatus(preRefactorV2Save, sector);
+  assert.equal(restoredV2.status, 'ok');
+  if (restoredV2.status === 'ok') {
+    assert.equal(restoredV2.trading.structureId, 'orbital_station');
+    assert.equal(restoredV2.trading.credits, 850.5);
+    assert.equal(restoredV2.trading.cargo.narcotics, 2);
+    assert.deepEqual(
+      getStationServices(restoredV2.trading, restoredV2.system),
+      freeportServices
+    );
+  }
+});
+
+test('Phase 2 pure concourse view builders handle market filters, Freeport split, destination bans, contracts, shipyard/outfitting, and tab gating', () => {
+  const sector = generateGalaxySector(1984);
+  const lawfulSys = sector.find(
+    (s) => s.faction === 'The Terran Directorate' && !isFreeportStation(s)
+  )!;
+  const freeportSys = sector.find((s) => isFreeportStation(s))!;
+
+  // 1. Tab derivation supports both full stations and restricted service subsets
+  assert.deepEqual(
+    deriveConcourseTabs({
+      services: getStationServices(lawfulSys, lawfulSys),
+      activeContractsCount: 2,
+      claimableCount: 1,
+    }).map((t) => t.label),
+    [
+      'Commodity Market',
+      'Contracts (2 · 1 Ready)',
+      'Shipyard / Outfitting',
+      'Fuel / Refuel',
+      'Status',
+    ]
+  );
+
+  assert.deepEqual(
+    deriveConcourseTabs({
+      services: ['refuel', 'repair'],
+      activeContractsCount: 3,
+      claimableCount: 1,
+    }).map((t) => t.id),
+    ['refuel', 'status']
+  );
+
+  // 2. Lawful market: contraband banned locally, category counts match total market
+  const lawfulState: TradingState = {
+    ...createInitialTradingState(lawfulSys),
+    credits: 5000,
+    cargo: { narcotics: 2, food: 3 },
+  };
+  const lawfulAllView = buildMarketExchangeView({
+    trading: lawfulState,
+    currentSystem: lawfulSys,
+    selectedRouteDestSystem: null,
+    categoryFilter: 'All',
+    isFreeport: false,
+    blackMarketEnabled: false,
+  });
+  assert.equal(lawfulAllView.blackMarketRows.length, 0);
+  assert.equal(lawfulAllView.standardRows.length, lawfulState.market.length);
+  assert.equal(
+    lawfulAllView.categoryCounts.find((c) => c.category === 'All')?.count,
+    lawfulState.market.length
+  );
+
+  const narcoticsRow = lawfulAllView.standardRows.find((r) => r.item.id === 'narcotics')!;
+  assert.equal(narcoticsRow.isBannedHere, true);
+  assert.equal(narcoticsRow.badgeLabel, 'CONTRABAND');
+  assert.equal(narcoticsRow.maxBuyable, 0);
+  assert.equal(narcoticsRow.canBuyOne, false);
+  assert.equal(narcoticsRow.canSell, false);
+  assert.equal(narcoticsRow.stockLabel, '0t (Restricted)');
+
+  // 3. Freeport market: contraband splits into highlighted blackMarketRows + destination ban warning
+  const freeportState: TradingState = {
+    ...createInitialTradingState(freeportSys),
+    credits: 5000,
+    cargo: { narcotics: 2 },
+  };
+  const freeportView = buildMarketExchangeView({
+    trading: freeportState,
+    currentSystem: freeportSys,
+    selectedRouteDestSystem: lawfulSys,
+    categoryFilter: 'Contraband',
+    isFreeport: true,
+    blackMarketEnabled: true,
+  });
+  assert.equal(freeportView.standardRows.length, 0);
+  assert.ok(freeportView.blackMarketRows.length > 0);
+  const blackNarcotics = freeportView.blackMarketRows.find((r) => r.item.id === 'narcotics')!;
+  assert.equal(blackNarcotics.inBlackMarketSection, true);
+  assert.equal(blackNarcotics.badgeLabel, 'BLACK MARKET');
+  assert.equal(blackNarcotics.isBannedHere, false);
+  assert.equal(blackNarcotics.isBannedAtDest, true);
+  assert.equal(blackNarcotics.destBannedLabel, `BANNED AT ${lawfulSys.name.toUpperCase()}`);
+  assert.equal(blackNarcotics.canSell, true);
+
+  // 4. Security clearance label differs cleanly between Freeport and Lawful
+  const lawfulSec = buildSecurityClearanceView(35, 10000, false);
+  const freeportSec = buildSecurityClearanceView(35, 10000, true);
+  assert.ok(lawfulSec.buttonLabel.startsWith('Settle Warrant ('));
+  assert.ok(freeportSec.buttonLabel.startsWith('Scrub ID ('));
+  assert.equal(lawfulSec.heat, 35);
+
+  // 5. Contracts, Shipyard, Outfitting, Refuel/Repair, and Status pure view models
+  const contractsView = buildContractsBoardView({
+    activeContracts: getActiveContracts(lawfulState),
+    availableContracts: lawfulState.availableContracts ?? [],
+    systemId: lawfulSys.id,
+    currentFaction: lawfulSys.faction,
+    cargo: lawfulState.cargo,
+    factionReputation: lawfulState.factionReputation,
+    contractBonusRate: 0.1,
+  });
+  assert.equal(contractsView.availableCards.length, (lawfulState.availableContracts ?? []).length);
+
+  const shipCards = buildShipyardCardsView({
+    currentShipId: lawfulState.shipId,
+    upgrades: lawfulState.upgrades,
+    credits: lawfulState.credits,
+    cargoUsed: getCargoUsed(lawfulState.cargo),
+    system: lawfulSys,
+    shipyardRebateRate: 0,
+  });
+  assert.equal(shipCards.length, SHIP_CLASSES.length);
+  assert.equal(shipCards.filter((c) => c.isOwned).length, 1);
+
+  const outfitView = buildOutfittingView({
+    shipId: lawfulState.shipId,
+    upgrades: lawfulState.upgrades,
+    credits: lawfulState.credits,
+    shipyardRebateRate: 0,
+  });
+  assert.equal(outfitView.cargoMaxed, false);
+
+  const refuelRepair = buildRefuelRepairView({
+    fuel: 3.5,
+    maxFuel: 7.0,
+    hull: 80,
+    maxHull: 100,
+    credits: 1000,
+    discountRate: 0.1,
+  });
+  assert.equal(refuelRepair.missingFuel, 3.5);
+  assert.equal(refuelRepair.missingHull, 20);
+  assert.equal(refuelRepair.discountPct, 10);
+
+  const statusView = buildStatusPanelView({
+    economy: lawfulSys.economy,
+    techLevel: lawfulSys.techLevel,
+    pirateKills: 4,
+    cargo: lawfulState.cargo,
+    avgCostBasis: lawfulState.avgCostBasis,
+    market: lawfulState.market,
+    currentFaction: lawfulSys.faction,
+    factionReputation: lawfulState.factionReputation,
+  });
+  assert.equal(statusView.cargoManifestRows.length, 2);
+  assert.equal(statusView.factionRows.filter((r) => r.isLocal).length, 1);
+
+  // 6. Pre-refactor v1 save (without structureId or bountyHeat) also loads cleanly
+  const preRefactorV1Save = {
+    version: 1,
+    savedAt: 1690000000000,
+    sectorSeed: 1984,
+    credits: 412,
+    cargoCapacity: 20,
+    cargo: { food: 5 },
+    avgCostBasis: { food: 12 },
+    fuel: 5,
+    maxFuel: 7,
+    hull: 95,
+    maxHull: 100,
+    pirateKills: 1,
+    shipId: 'courier',
+    upgrades: { cargoBayTier: 0, pulseLaserMk2: false, shieldBooster: false, fuelScoop: false },
+    systemId: lawfulSys.id,
+    systemCoords: { x: lawfulSys.x, y: lawfulSys.y },
+  };
+  const restoredV1 = restoreSaveWithStatus(preRefactorV1Save, sector);
+  assert.equal(restoredV1.status, 'ok');
+  if (restoredV1.status === 'ok') {
+    assert.equal(restoredV1.trading.structureId, 'orbital_station');
+    assert.equal(restoredV1.trading.credits, 412);
+    assert.equal(getStationServices(restoredV1.trading, restoredV1.system).length, 7);
+  }
+});
+
 
 
 

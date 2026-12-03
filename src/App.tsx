@@ -33,7 +33,6 @@ import {
 } from './game/galaxy';
 import { getFactionStanding } from './game/factions';
 import { COMMERCIAL_DESTRUCTION_REP_PENALTY } from './game/commercial';
-import { PATROL_DESTRUCTION_REP_PENALTY } from './game/patrols';
 import { markSystemDiscovered } from './game/phenomena';
 import {
   clearSavedGame,
@@ -50,17 +49,22 @@ import { detectSoftwareGl } from './game/LowPolyHelpers';
 import { detectDefaultVisualQuality } from './game/spaceDepth';
 import { DEFAULT_SHIP_ID, getShipClassSpec } from './game/ships';
 import {
+  applyBountyHeatDecay,
   applyEmergencyDistressJump,
   applyEscapePodEjection,
+  applyHyperspaceHeatDecay,
+  applyPatrolCrimePenalty,
   awardPirateBounty,
   buyCommodity,
   buyMaxCommodity,
+  clearBountyHeatAtStation,
   collectSalvageOre,
   createDefaultUpgrades,
   createInitialTradingState,
   createStationMarket,
   getCargoUsed,
   grantFactionReputation,
+  type PatrolScanResolutionChoice,
   purchaseCargoExtension,
   purchaseFuelScoop,
   purchasePulseLaserMk2,
@@ -69,6 +73,7 @@ import {
   recordVisitedMarket,
   refuelShip,
   repairHull,
+  resolvePatrolScanAction,
   sellCommodity,
 } from './game/trading';
 import { applyHudThemeToDocument } from './game/themes';
@@ -167,6 +172,8 @@ function createInitialHud(
     },
     alertMessage: null,
     activeContracts: getActiveContracts(initialTrading),
+    bountyHeat: initialTrading.bountyHeat ?? 0,
+    patrolScanHail: null,
   };
 }
 
@@ -380,8 +387,10 @@ export default function App() {
     );
     engineRef.current?.syncTradingMeta({
       credits: next.credits,
+      cargo: next.cargo,
       cargoUsed: getCargoUsed(next.cargo),
       cargoCapacity: next.cargoCapacity,
+      bountyHeat: next.bountyHeat ?? 0,
       fuel: next.fuel,
       maxFuel: next.maxFuel,
       hull: next.hull,
@@ -393,6 +402,8 @@ export default function App() {
       system: sys,
       activeContracts: enrichedContracts,
       factionReputation: next.factionReputation,
+      factionHostility: next.factionHostility,
+      careerFlightSec: next.careerFlightSec,
     });
   }, []);
 
@@ -528,17 +539,30 @@ export default function App() {
           return nextState;
         });
       },
-      onPatrolDestroyed: (_patrolName, faction) => {
+      onPatrolAttacked: (_patrolName, faction) => {
         setTrading((prev) => {
-          const penaltyRes = grantFactionReputation(
-            prev,
-            faction,
-            -PATROL_DESTRUCTION_REP_PENALTY
-          );
+          const penaltyRes = applyPatrolCrimePenalty(prev, faction, 'attack');
           const nextState = penaltyRes.state;
           syncEngineTrading(nextState);
           persistSave(nextState);
           return nextState;
+        });
+      },
+      onPatrolDestroyed: (_patrolName, faction) => {
+        setTrading((prev) => {
+          const penaltyRes = applyPatrolCrimePenalty(prev, faction, 'destroy');
+          const nextState = penaltyRes.state;
+          syncEngineTrading(nextState);
+          persistSave(nextState);
+          return nextState;
+        });
+      },
+      onHeatDecay: (elapsedSec) => {
+        setTrading((prev) => {
+          const res = applyBountyHeatDecay(prev, elapsedSec, 'flight');
+          if (res.heatDelta === 0) return prev;
+          syncEngineTrading(res.state);
+          return res.state;
         });
       },
       onCommercialDestroyed: (_vesselName, faction) => {
@@ -598,11 +622,15 @@ export default function App() {
             systemName: destination.name,
             economy: destination.economy,
             techLevel: destination.techLevel,
+            faction: destination.faction,
+            stationArchetype: destination.stationArchetype,
+            securityLevel: destination.securityLevel,
             discoveredSystemIds: markSystemDiscovered(prev.discoveredSystemIds, destination.id)
               .nextIds,
             market: createStationMarket(destination, 1),
           };
-          const surveyRes = advanceSurveyContracts(baseNext, destination.id);
+          const decayed = applyHyperspaceHeatDecay(baseNext, 1).state;
+          const surveyRes = advanceSurveyContracts(decayed, destination.id);
           const nextState = surveyRes.state;
           if (surveyRes.newlyReadyContracts.length > 0) {
             engineRef.current?.audio.playBountyChime(false);
@@ -621,6 +649,19 @@ export default function App() {
           if (Math.abs(prev.fuel - newFuelLY) < 0.05) return prev;
           return { ...prev, fuel: newFuelLY };
         });
+      },
+      onResolvePatrolScan: (choice: PatrolScanResolutionChoice, _patrolId, faction, timedOut) => {
+        const cur = tradingRef.current;
+        const sys =
+          galaxySectorRef.current.find((s) => s.id === cur.systemId) ?? defaultSystemRef.current;
+        const res = resolvePatrolScanAction(cur, choice, faction, sys.securityLevel, { timedOut });
+        if (res.ok) {
+          tradingRef.current = res.state;
+          setTrading(res.state);
+          syncEngineTrading(res.state);
+          persistSave(res.state);
+        }
+        return res;
       },
     },
     initialSettings
@@ -642,6 +683,20 @@ export default function App() {
       engineRef.current = null;
     };
   }, [initialSession.system, initialSettings, persistSave, syncEngineTrading]);
+
+  // Passive bounty heat decay while docked (faster than in-flight decay)
+  useEffect(() => {
+    if (!hud.isDocked || (trading.bountyHeat ?? 0) <= 0) return;
+    const timer = window.setInterval(() => {
+      setTrading((prev) => {
+        const res = applyBountyHeatDecay(prev, 10, 'docked');
+        if (res.heatDelta === 0) return prev;
+        syncEngineTrading(res.state);
+        return res.state;
+      });
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [hud.isDocked, trading.bountyHeat, syncEngineTrading]);
 
   // Apply active HUD theme CSS variables & radar tint, and persist pilot settings
   useEffect(() => {
@@ -978,6 +1033,21 @@ export default function App() {
     }
   };
 
+  const handleClearBountyHeat = () => {
+    const res = clearBountyHeatAtStation(trading, currentSystem);
+    if (res.ok) {
+      engineRef.current?.audio.playTrade();
+      setTrading(res.state);
+      syncEngineTrading(res.state);
+      persistSave(res.state);
+      setTradeFeedback(
+        `Customs heat cleared for ${res.cost.toFixed(0)} Cr`
+      );
+    } else if (res.error) {
+      setTradeFeedback(res.error);
+    }
+  };
+
   const handleRefuel = () => {
     const discountRate = getFactionStanding(
       currentSystem.faction,
@@ -1269,6 +1339,7 @@ export default function App() {
             setNexusOpen((prev) => !prev);
           }}
           onTriggerJump={() => engineRef.current?.triggerHyperspaceJump()}
+          onResolvePatrolScan={(choice) => engineRef.current?.resolvePatrolScan(choice)}
           routeSummary={
             activeRoutePlan?.reachable && activeRoutePlan.totalJumps > 1 && routeDestSystem
               ? {
@@ -1293,10 +1364,12 @@ export default function App() {
         credits={trading.credits}
         cargo={trading.cargo}
         avgCostBasis={trading.avgCostBasis}
+        bountyHeat={trading.bountyHeat ?? 0}
         activeContracts={getActiveContracts(trading)}
         discoveredSystemIds={trading.discoveredSystemIds ?? ['sys-0']}
         visitedMarkets={trading.visitedMarkets ?? {}}
         factionReputation={trading.factionReputation}
+        factionHostility={trading.factionHostility}
         hasFuelScoop={trading.upgrades.fuelScoop}
         isDocked={hud.isDocked}
         onSelectSystem={(sys) => {
@@ -1322,6 +1395,7 @@ export default function App() {
         open={hud.phase === 'paused' && hud.isDocked && !escapePodSummary}
         trading={trading}
         currentSystem={currentSystem}
+        selectedRouteDestSystem={routeDestSystem}
         tradeFeedback={tradeFeedback}
         saleToast={saleToast}
         lastSavedAt={lastSavedAt}
@@ -1329,6 +1403,7 @@ export default function App() {
         onBuy={handleBuy}
         onBuyMax={handleBuyMax}
         onSell={handleSell}
+        onClearBountyHeat={handleClearBountyHeat}
         onRefuel={handleRefuel}
         onRepairHull={handleRepairHull}
         onUpgradeCargo={handleUpgradeCargo}

@@ -1,13 +1,16 @@
-import { sanitizeFactionReputation } from './factions';
+import { sanitizeFactionHostility, sanitizeFactionReputation } from './factions';
 import { DEFAULT_SECTOR_SEED } from './galaxy';
+import { SMUGGLING_BALANCE_CONFIG } from './smugglingConfig';
 import {
   CARGO_UPGRADE_MAX_TIER,
+  clampBountyHeat,
   createDefaultUpgrades,
   createStationMarket,
 } from './trading';
 import { DEFAULT_SHIP_ID, computeShipCapacities, isShipClassId } from './ships';
 import { sanitizeCaptainName, sanitizeShipCustomName } from './identity';
 import { isHudThemeId } from './themes';
+import { resolveStationStructureId } from './stationServices';
 import { isVisualQuality } from './spaceDepth';
 import type {
   CameraMode,
@@ -18,6 +21,7 @@ import type {
   ShipClassId,
   ShipUpgrades,
   StarSystem,
+  StationStructureId,
   TradingState,
   VisitedMarketRecord,
   VisualQuality,
@@ -28,7 +32,7 @@ export const LEGACY_SETTINGS_STORAGE_KEY = 'coriolis_frontier_settings_v1';
 export const SAVE_STORAGE_KEY = 'poly_void_save_v1';
 export const SAVE_BACKUP_STORAGE_KEY = 'poly_void_save_backup_v1';
 export const SETTINGS_STORAGE_KEY = 'poly_void_settings_v1';
-export const CURRENT_SAVE_VERSION = 1;
+export const CURRENT_SAVE_VERSION = 2;
 
 export interface PilotSettings {
   muted: boolean;
@@ -78,6 +82,10 @@ export interface SaveGameData {
   discoveredSystemIds?: string[];
   visitedMarkets?: Record<string, VisitedMarketRecord>;
   factionReputation?: Partial<Record<FactionName, number>>;
+  factionHostility?: Partial<Record<FactionName, number>>;
+  bountyHeat?: number;
+  careerFlightSec?: number;
+  structureId?: StationStructureId;
 }
 
 export interface StorageLike {
@@ -122,7 +130,20 @@ export function migrateLegacyStorageKey(
 export type SaveMigrationFn = (data: Record<string, unknown>) => Record<string, unknown>;
 export type SaveMigrationsMap = Record<number, SaveMigrationFn>;
 
-export const SAVE_MIGRATIONS: SaveMigrationsMap = {};
+export const SAVE_MIGRATIONS: SaveMigrationsMap = {
+  1: (data) => ({
+    ...data,
+    version: 2,
+    factionHostility:
+      data.factionHostility && typeof data.factionHostility === 'object'
+        ? data.factionHostility
+        : {},
+    careerFlightSec:
+      typeof data.careerFlightSec === 'number' && Number.isFinite(data.careerFlightSec)
+        ? Math.max(0, data.careerFlightSec)
+        : SMUGGLING_BALANCE_CONFIG.scan.newPilotGraceSec,
+  }),
+};
 
 export interface SaveMigrationOptions {
   targetVersion?: number;
@@ -223,6 +244,14 @@ export function serializeSaveState(
         : Array.from(new Set(['sys-0', system.id])),
     visitedMarkets: trading.visitedMarkets ? { ...trading.visitedMarkets } : {},
     factionReputation: sanitizeFactionReputation(trading.factionReputation),
+    factionHostility: sanitizeFactionHostility(trading.factionHostility),
+    bountyHeat: clampBountyHeat(trading.bountyHeat ?? 0),
+    careerFlightSec: Math.max(
+      0,
+      Math.round((trading.careerFlightSec ?? SMUGGLING_BALANCE_CONFIG.scan.newPilotGraceSec) * 10) /
+        10
+    ),
+    ...(trading.structureId ? { structureId: resolveStationStructureId({ structureId: trading.structureId }) } : {}),
   };
 }
 
@@ -466,6 +495,16 @@ export function restoreSaveWithStatus(
       systemName: system.name,
       economy: system.economy,
       techLevel: system.techLevel,
+      faction: system.faction,
+      stationArchetype: system.stationArchetype,
+      structureId: resolveStationStructureId({
+        structureId:
+          typeof data.structureId === 'string'
+            ? (data.structureId as StationStructureId)
+            : system.structureId,
+      }),
+      securityLevel: system.securityLevel,
+      bountyHeat: clampBountyHeat(typeof data.bountyHeat === 'number' ? data.bountyHeat : 0),
       market: createStationMarket(system, 1),
       activeContracts,
       availableContracts,
@@ -474,6 +513,11 @@ export function restoreSaveWithStatus(
       discoveredSystemIds,
       visitedMarkets,
       factionReputation: sanitizeFactionReputation(data.factionReputation),
+      factionHostility: sanitizeFactionHostility(data.factionHostility),
+      careerFlightSec:
+        typeof data.careerFlightSec === 'number' && Number.isFinite(data.careerFlightSec)
+          ? Math.max(0, Math.round(data.careerFlightSec * 10) / 10)
+          : SMUGGLING_BALANCE_CONFIG.scan.newPilotGraceSec,
     },
   };
 }

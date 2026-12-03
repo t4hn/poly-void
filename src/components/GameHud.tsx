@@ -6,6 +6,7 @@ import {
   MOUSE_DEADZONE_PX,
 } from '../game/flightMath';
 import { formatCommanderCallsign } from '../game/identity';
+import type { PatrolScanResolutionChoice } from '../game/trading';
 import type { HudSnapshot } from '../game/types';
 
 interface GameHudProps {
@@ -21,6 +22,7 @@ interface GameHudProps {
   onToggleStarMap: () => void;
   onToggleNexus: () => void;
   onTriggerJump: () => void;
+  onResolvePatrolScan?: (choice: PatrolScanResolutionChoice) => void;
   routeSummary?: {
     destinationName: string;
     remainingHops: number;
@@ -58,6 +60,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onToggleStarMap,
   onToggleNexus,
   onTriggerJump,
+  onResolvePatrolScan,
   routeSummary = null,
 }) => {
   const [showControls, setShowControls] = useState(false);
@@ -650,9 +653,129 @@ export const GameHud: React.FC<GameHudProps> = ({
       )}
 
       {/* Transient Alert Banner (top-center clear zone) */}
-      {hud.alertMessage && hud.hyperspaceCountdown === null && !hud.isScoopingFuel && (
+      {hud.alertMessage && hud.hyperspaceCountdown === null && !hud.isScoopingFuel && !hud.patrolScanHail && (
         <div className="fixed z-30 top-4 left-1/2 -translate-x-1/2 rounded-lg px-4 py-1.5 bg-[#090d16]/90 border border-amber-400/50 font-mono-tech text-xs tracking-[0.12em] uppercase text-amber-200 whitespace-nowrap max-w-[580px] truncate">
           {hud.alertMessage}
+        </div>
+      )}
+
+      {/* Timed Patrol Cargo Scan Hail Banner (upper-center clear of center reticle) */}
+      {hud.patrolScanHail && hud.hyperspaceCountdown === null && !uiOverlayOpen && (
+        <div
+          data-testid="patrol-scan-hail-banner"
+          className="fixed z-30 top-4 left-1/2 -translate-x-1/2 pointer-events-auto rounded-lg w-[460px] max-w-[calc(100vw-2rem)] bg-[#070c18]/95 border border-sky-400/75 px-3.5 py-2.5 shadow-xl"
+        >
+          <div className="flex items-center justify-between gap-2 font-mono-tech text-[10px] uppercase tracking-[0.14em]">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className="font-bold truncate"
+                style={{ color: getFactionSpec(hud.patrolScanHail.faction).badgeColorCss }}
+              >
+                {hud.patrolScanHail.patrolName}
+              </span>
+              <span className="text-slate-400 truncate">
+                · {getFactionSpec(hud.patrolScanHail.faction).shortName} Customs
+              </span>
+            </div>
+            <span
+              data-testid="patrol-scan-timer"
+              className="shrink-0 font-bold text-amber-300 tabular-nums"
+            >
+              {hud.patrolScanHail.timeRemainingSec.toFixed(1)}s
+            </span>
+          </div>
+
+          <div className="h-1.5 bg-slate-800 rounded overflow-hidden mt-1.5 mb-2">
+            <div
+              className={`h-full transition-[width] duration-75 ${
+                hud.patrolScanHail.hasContraband ? 'bg-rose-400' : 'bg-sky-400'
+              }`}
+              style={{
+                width: `${Math.max(
+                  0,
+                  Math.min(
+                    100,
+                    (hud.patrolScanHail.timeRemainingSec /
+                      Math.max(0.1, hud.patrolScanHail.totalDurationSec)) *
+                      100
+                  )
+                )}%`,
+              }}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono-tech text-[11px] mb-2">
+            <span className={hud.patrolScanHail.hasContraband ? 'text-rose-200 font-semibold' : 'text-sky-200'}>
+              {hud.patrolScanHail.reasonLabel}
+            </span>
+            {hud.patrolScanHail.estimatedFineCr > 0 && (
+              <span className="text-amber-300 font-semibold tabular-nums shrink-0">
+                Fine: {hud.patrolScanHail.estimatedFineCr.toFixed(0)} Cr
+              </span>
+            )}
+          </div>
+
+          {hud.patrolScanHail.flaggedItems.length > 0 && (
+            <div className="mb-2 font-mono-tech text-[10px] text-rose-200/90 truncate">
+              Flagged:{' '}
+              {hud.patrolScanHail.flaggedItems
+                .map((i) => `${i.quantity}t ${i.commodityName}`)
+                .join(', ')}
+            </div>
+          )}
+
+          <div className="grid grid-cols-4 gap-1.5 font-mono-tech text-[10px] uppercase tracking-wider">
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="scan-action-comply"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onResolvePatrolScan?.('comply');
+              }}
+              className="rounded px-2 py-1.5 bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/60 text-sky-100 font-semibold cursor-pointer whitespace-nowrap"
+            >
+              [1] Comply
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="scan-action-dump"
+              disabled={!hud.patrolScanHail.hasContraband}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onResolvePatrolScan?.('dump');
+              }}
+              className="rounded px-2 py-1.5 bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/60 text-amber-100 font-semibold disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+            >
+              [2] Dump
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="scan-action-pay-fine"
+              disabled={hud.credits + 0.001 < hud.patrolScanHail.estimatedFineCr}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onResolvePatrolScan?.('pay_fine');
+              }}
+              className="rounded px-2 py-1.5 bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/60 text-emerald-100 font-semibold disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
+            >
+              [3] Fine
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="scan-action-run"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onResolvePatrolScan?.('run');
+              }}
+              className="rounded px-2 py-1.5 bg-rose-500/25 hover:bg-rose-500/40 border border-rose-400/70 text-rose-100 font-bold cursor-pointer whitespace-nowrap"
+            >
+              [4] Run
+            </button>
+          </div>
         </div>
       )}
 
@@ -789,6 +912,14 @@ export const GameHud: React.FC<GameHudProps> = ({
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
+              {hud.bountyHeat > 0 && (
+                <span
+                  data-testid="hud-bounty-heat"
+                  className="rounded-sm px-1.5 py-0.5 bg-amber-500/20 border border-amber-400/60 text-amber-200 font-bold tabular-nums"
+                >
+                  HEAT {hud.bountyHeat}
+                </span>
+              )}
               {hud.activePirateCount > 0 && (
                 <span
                   data-testid="hud-hostile-alert"

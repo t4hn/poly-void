@@ -32,7 +32,7 @@ import {
   getCommercialSpawnConfig,
 } from './commercial';
 import { canJumpToSystem, MAX_JUMP_RANGE_LY } from './galaxy';
-import { getApproachCommsHail, getFactionSpec, getStationArchetypeLabel } from './factions';
+import { getApproachCommsHail, getFactionSpec, getFactionStanding, getStationArchetypeLabel } from './factions';
 import {
   DEFAULT_CAPTAIN_NAME,
   DEFAULT_SHIP_CUSTOM_NAME,
@@ -45,12 +45,21 @@ import {
   type MidDebrisLaserHit,
   ParticleField,
 } from './ParticleField';
-import { PatrolManager } from './PatrolManager';
+import { PatrolManager, type PatrolShip } from './PatrolManager';
 import {
+  AUTO_RUN_HEAT_THRESHOLD,
+  PATROL_ARRIVAL_COOLDOWN_SEC,
   PATROL_DESTRUCTION_REP_PENALTY,
+  PATROL_SCAN_COOLDOWN_SEC,
+  PATROL_SCAN_DURATION_SEC,
+  PATROL_SCAN_TRIGGER_RANGE_M,
+  evaluateIllegalCanisterScoop,
+  evaluatePatrolCanisterInterception,
+  evaluatePatrolScanTrigger,
   evaluateSecurityPatrolSpawn,
   getFactionPatrolRoster,
   getPatrolSpawnConfig,
+  isNewPilotProtected,
 } from './patrols';
 import { PirateManager } from './PirateManager';
 import { PlanetSystem } from './PlanetSystem';
@@ -83,16 +92,24 @@ import {
   type DebrisContactInputs,
   type DebrisContactResult,
 } from './spaceDepth';
-import { createDefaultUpgrades } from './trading';
+import {
+  type PatrolScanResolutionChoice,
+  type PatrolScanResolutionResult,
+  computePatrolScanFine,
+  createDefaultUpgrades,
+  getInFlightPatrolContraband,
+} from './trading';
 import { getHudTheme } from './themes';
 import type { PilotSettings } from './saveState';
 import type {
   CameraMode,
+  CargoManifest,
   Contract,
   FactionName,
   GamePhase,
   HudSnapshot,
   NavWaypointSummary,
+  PatrolScanHail,
   RadarBlip,
   SalvageCommodityId,
   ScreenHostileMarker,
@@ -102,6 +119,28 @@ import type {
   TargetInfo,
   VisualQuality,
 } from './types';
+
+function mapCargoToSalvageId(commodityId: string): SalvageCommodityId {
+  switch (commodityId) {
+    case 'palladium':
+    case 'titanium':
+    case 'platinum':
+    case 'alloys':
+    case 'machinery':
+    case 'luxury_goods':
+    case 'precious_metals':
+    case 'volatile_isotopes':
+    case 'cybernetics':
+    case 'munitions':
+    case 'veil_resonators':
+    case 'narcotics':
+    case 'forbidden_relics':
+    case 'encrypted_ai_cores':
+      return commodityId;
+    default:
+      return 'luxury_goods';
+  }
+}
 
 const _fwd = new THREE.Vector3();
 const _right = new THREE.Vector3();
@@ -159,7 +198,9 @@ export interface SpaceSimCallbacks {
     isPirateCargo: boolean
   ) => void;
   onPirateDestroyed: (pirateName: string, bountyCr: number, missionContractId?: string) => void;
+  onPatrolAttacked?: (patrolName: string, faction: FactionName) => void;
   onPatrolDestroyed?: (patrolName: string, faction: FactionName) => void;
+  onHeatDecay?: (elapsedSec: number) => void;
   onCommercialDestroyed?: (
     vesselName: string,
     faction: FactionName,
@@ -170,6 +211,12 @@ export interface SpaceSimCallbacks {
   onToggleStarMap: () => void;
   onHyperspaceComplete: (destination: StarSystem, fuelUsedLY: number) => void;
   onFuelScooped: (newFuelLY: number) => void;
+  onResolvePatrolScan?: (
+    choice: PatrolScanResolutionChoice,
+    patrolId: string,
+    faction: FactionName,
+    timedOut: boolean
+  ) => PatrolScanResolutionResult | void;
 }
 
 export class SpaceSimEngine {
@@ -207,8 +254,10 @@ export class SpaceSimEngine {
     }
   };
   private credits = 100.0;
+  private cargo: CargoManifest = {};
   private cargoUsed = 0;
   private cargoCapacity = 20;
+  private bountyHeat = 0;
   private fuel = MAX_JUMP_RANGE_LY;
   private maxFuel = MAX_JUMP_RANGE_LY;
   private currentSystem: StarSystem;
@@ -234,9 +283,16 @@ export class SpaceSimEngine {
   private pirateSpawnTimer = 5.0;
   private pirateCooldownTimer = 0;
   private patrolSpawnTimer = 8.0;
+  private patrolScanCooldownTimer = PATROL_ARRIVAL_COOLDOWN_SEC;
+  private patrolScanCheckTimer = 2.0;
+  private activePatrolScanHail: PatrolScanHail | null = null;
   private commercialSpawnTimer = 5.5;
   private activeContracts: Contract[] = [];
   private factionReputation: Partial<Record<FactionName, number>> = {};
+  private factionHostility: Partial<Record<FactionName, number>> = {};
+  private careerFlightSec = 0;
+  private flightHeatDecayTimerSec = 0;
+  private scanRng: () => number = Math.random;
   private spawnedBountyContractIds = new Set<string>();
   private approachedStationHailedSystemId: string | null = null;
 
@@ -470,8 +526,10 @@ export class SpaceSimEngine {
 
   public syncTradingMeta(meta: {
     credits: number;
+    cargo?: CargoManifest;
     cargoUsed: number;
     cargoCapacity: number;
+    bountyHeat?: number;
     fuel: number;
     maxFuel: number;
     hull: number;
@@ -483,10 +541,18 @@ export class SpaceSimEngine {
     system: StarSystem;
     activeContracts?: Contract[];
     factionReputation?: Partial<Record<FactionName, number>>;
+    factionHostility?: Partial<Record<FactionName, number>>;
+    careerFlightSec?: number;
   }): void {
     this.credits = meta.credits;
+    if (meta.cargo) {
+      this.cargo = { ...meta.cargo };
+    }
     this.cargoUsed = meta.cargoUsed;
     this.cargoCapacity = meta.cargoCapacity;
+    if (typeof meta.bountyHeat === 'number') {
+      this.bountyHeat = meta.bountyHeat;
+    }
     this.fuel = meta.fuel;
     this.maxFuel = meta.maxFuel;
     if (typeof meta.pirateKills === 'number') {
@@ -497,6 +563,12 @@ export class SpaceSimEngine {
     }
     if (meta.factionReputation) {
       this.factionReputation = { ...meta.factionReputation };
+    }
+    if (meta.factionHostility) {
+      this.factionHostility = { ...meta.factionHostility };
+    }
+    if (typeof meta.careerFlightSec === 'number' && Number.isFinite(meta.careerFlightSec)) {
+      this.careerFlightSec = Math.max(this.careerFlightSec, meta.careerFlightSec);
     }
     this.shipId = meta.shipId ?? DEFAULT_SHIP_ID;
     if (meta.captainName !== undefined) {
@@ -560,12 +632,88 @@ export class SpaceSimEngine {
 
     this.hyperspaceFlash = 1.0;
     this.wasCruiseActive = false;
+    this.activePatrolScanHail = null;
+    this.patrolScanCooldownTimer = PATROL_ARRIVAL_COOLDOWN_SEC;
     this.audio.playHyperspaceBoom();
     this.computer.speak(SHIP_COMPUTER_LINES.hyperspaceComplete);
     this.selectedJumpSystem = null;
     this.applySystemLayout(destination, true, true);
     this.setAlert(`DISTRESS TOW ARRIVED IN ${destination.name.toUpperCase()}`, 3.4);
     this.emitHudSnapshot();
+  }
+
+  public resolvePatrolScan(choice: PatrolScanResolutionChoice, timedOut = false): void {
+    const hail = this.activePatrolScanHail;
+    if (!hail) return;
+
+    const res = this.callbacks.onResolvePatrolScan?.(
+      choice,
+      hail.patrolId,
+      hail.faction,
+      timedOut
+    );
+    if (res && !res.ok) {
+      this.audio.playUiBlip('tab');
+      this.setAlert(res.error ?? 'CANNOT SETTLE CUSTOMS LEVY', 2.4);
+      return;
+    }
+
+    this.activePatrolScanHail = null;
+    this.patrolScanCooldownTimer = PATROL_SCAN_COOLDOWN_SEC;
+
+    if (res && res.dumpedItems.length > 0) {
+      this.ship.getForward(_fwd);
+      this.ship.getUp(_up);
+      this.ship.getRight(_right);
+      res.dumpedItems.forEach((dumped, idx) => {
+        const dropPos = this.ship.position
+          .clone()
+          .addScaledVector(_fwd, 64 + idx * 18)
+          .addScaledVector(_up, -14)
+          .addScaledVector(_right, (idx % 2 === 0 ? -1 : 1) * 16);
+        this.asteroids.spawnCanister(
+          dropPos,
+          mapCargoToSalvageId(dumped.commodityId),
+          dumped.quantity,
+          0,
+          { isIllegal: true }
+        );
+      });
+    }
+
+    if (res?.hostile) {
+      const patrol = this.patrols.patrols.find((p) => p.id === hail.patrolId);
+      if (patrol) {
+        this.patrols.setWingHostile(patrol.wingId, true);
+      } else {
+        for (const p of this.patrols.patrols) {
+          if (!p.destroyed && p.faction === hail.faction) {
+            this.patrols.setWingHostile(p.wingId, true);
+          }
+        }
+      }
+      if (this.ship.cruiseActive) {
+        this.ship.dropFromCruise(185);
+        this.wasCruiseActive = false;
+        this.audio.playCruiseDisengage(true);
+      }
+      this.audio.playProximityWarning(true);
+    } else {
+      this.audio.playUiBlip('select');
+    }
+
+    if (res?.summary) {
+      this.setAlert(res.summary.toUpperCase(), 3.6);
+    }
+    this.emitHudSnapshot();
+  }
+
+  public setScanRng(rng: () => number): void {
+    this.scanRng = rng;
+  }
+
+  public getCareerFlightSec(): number {
+    return this.careerFlightSec;
   }
 
   public applyPilotSettings(settings: PilotSettings): void {
@@ -1034,6 +1182,11 @@ export class SpaceSimEngine {
     this.starMapOpen = false;
     this.nexusOpen = false;
     this.autoDockActive = false;
+    this.activePatrolScanHail = null;
+    this.patrolScanCooldownTimer = PATROL_ARRIVAL_COOLDOWN_SEC;
+    this.careerFlightSec = 0;
+    this.flightHeatDecayTimerSec = 0;
+    this.factionHostility = {};
     this.hyperspaceCountdown = null;
     this.hyperspaceFlash = 0;
     this.asteroidsCleared = 0;
@@ -1083,6 +1236,7 @@ export class SpaceSimEngine {
   private enterDockingBay(): void {
     this.isDocked = true;
     this.autoDockActive = false;
+    this.activePatrolScanHail = null;
     this.ship.cruiseActive = false;
     this.wasCruiseActive = false;
     this.ship.cruiseBlend = 0;
@@ -1116,6 +1270,8 @@ export class SpaceSimEngine {
 
     this.hyperspaceFlash = 1.0;
     this.wasCruiseActive = false;
+    this.activePatrolScanHail = null;
+    this.patrolScanCooldownTimer = PATROL_ARRIVAL_COOLDOWN_SEC;
     this.audio.playHyperspaceBoom();
     this.computer.speak(SHIP_COMPUTER_LINES.hyperspaceComplete);
     this.selectedJumpSystem = null;
@@ -1198,6 +1354,34 @@ export class SpaceSimEngine {
       if (e.code === 'KeyH' && !e.repeat && (this.phase === 'playing' || this.starMapOpen)) {
         if (!this.isDocked) {
           this.triggerHyperspaceJump();
+        }
+      }
+      if (
+        this.activePatrolScanHail &&
+        this.phase === 'playing' &&
+        !this.starMapOpen &&
+        !this.isDocked &&
+        !e.repeat
+      ) {
+        if (e.code === 'Digit1') {
+          e.preventDefault();
+          this.resolvePatrolScan('comply');
+          return;
+        }
+        if (e.code === 'Digit2') {
+          e.preventDefault();
+          this.resolvePatrolScan('dump');
+          return;
+        }
+        if (e.code === 'Digit3') {
+          e.preventDefault();
+          this.resolvePatrolScan('pay_fine');
+          return;
+        }
+        if (e.code === 'Digit4') {
+          e.preventDefault();
+          this.resolvePatrolScan('run');
+          return;
         }
       }
       if (this.starMapOpen) {
@@ -1587,7 +1771,34 @@ export class SpaceSimEngine {
       this.pirates.update(dt, this.ship.position, this.ship.velocity, () => {
         this.audio.playEnemyLaser();
       });
-      this.patrols.update(dt, this.ship.position);
+      this.patrols.update(dt, this.ship.position, this.ship.velocity, () => {
+        this.audio.playEnemyLaser();
+      });
+      this.careerFlightSec += dt;
+      if (this.bountyHeat > 0) {
+        this.flightHeatDecayTimerSec += dt;
+        if (this.flightHeatDecayTimerSec >= 30) {
+          this.callbacks.onHeatDecay?.(this.flightHeatDecayTimerSec);
+          this.flightHeatDecayTimerSec = 0;
+        }
+      } else {
+        this.flightHeatDecayTimerSec = 0;
+      }
+      if (this.activePatrolScanHail && !this.isDocked && this.hyperspaceCountdown === null) {
+        this.activePatrolScanHail.timeRemainingSec = Math.max(
+          0,
+          this.activePatrolScanHail.timeRemainingSec - dt
+        );
+        if (this.activePatrolScanHail.timeRemainingSec <= 0) {
+          const autoChoice: PatrolScanResolutionChoice =
+            this.activePatrolScanHail.hasContraband || this.bountyHeat >= AUTO_RUN_HEAT_THRESHOLD
+              ? 'run'
+              : 'comply';
+          this.resolvePatrolScan(autoChoice, true);
+        }
+      }
+      this.updatePatrolCargoScan(dt);
+      this.updatePatrolCanisterInterception();
       this.commercials.update(dt, this.ship.position);
       if (
         prevActivePirates > 0 &&
@@ -1897,6 +2108,139 @@ export class SpaceSimEngine {
     );
   }
 
+  private triggerPatrolScanHail(patrol: PatrolShip, customReasonLabel?: string): void {
+    const flaggedItems = getInFlightPatrolContraband(this.cargo, patrol.faction);
+    const standingTier = getFactionStanding(
+      patrol.faction,
+      this.factionReputation[patrol.faction] ?? 0
+    ).tierIndex;
+    const hostility = this.factionHostility[patrol.faction] ?? 0;
+
+    this.patrols.markWingScanned(patrol.wingId);
+    this.patrolScanCooldownTimer = PATROL_SCAN_COOLDOWN_SEC;
+
+    const { estimatedFineCr, heatDeltaIfCaught } = computePatrolScanFine(
+      flaggedItems,
+      this.bountyHeat,
+      this.currentSystem.securityLevel,
+      { standingTier, hostility }
+    );
+
+    this.activePatrolScanHail = {
+      patrolId: patrol.id,
+      patrolName: patrol.name,
+      faction: patrol.faction,
+      securityLevel: this.currentSystem.securityLevel,
+      timeRemainingSec: PATROL_SCAN_DURATION_SEC,
+      totalDurationSec: PATROL_SCAN_DURATION_SEC,
+      flaggedItems,
+      hasContraband: flaggedItems.length > 0,
+      bountyHeat: this.bountyHeat,
+      estimatedFineCr,
+      heatDeltaIfCaught,
+      reasonLabel:
+        customReasonLabel ??
+        (flaggedItems.length > 0
+          ? `${flaggedItems.length} Contraband Type(s) Detected`
+          : this.bountyHeat > 0
+            ? `Customs Warrant Alert (Heat ${this.bountyHeat})`
+            : 'Routine Security Cargo Sweep'),
+    };
+
+    if (this.ship.cruiseActive) {
+      this.ship.dropFromCruise(185);
+      this.wasCruiseActive = false;
+      this.audio.playCruiseDisengage(true);
+    }
+    this.audio.playProximityWarning(flaggedItems.length > 0 || this.bountyHeat >= AUTO_RUN_HEAT_THRESHOLD);
+    this.setAlert(`CUSTOMS SCAN HAIL — ${patrol.name.toUpperCase()}`, 3.2);
+    this.emitHudSnapshot();
+  }
+
+  private updatePatrolCargoScan(dt: number): void {
+    this.patrolScanCooldownTimer = Math.max(0, this.patrolScanCooldownTimer - dt);
+    this.patrolScanCheckTimer -= dt;
+    if (this.patrolScanCheckTimer > 0) return;
+    this.patrolScanCheckTimer = 2.0;
+
+    let nearestPatrol: PatrolShip | null = null;
+    let nearestDist = Infinity;
+    for (const pat of this.patrols.patrols) {
+      if (
+        pat.destroyed ||
+        pat.hostileToPlayer ||
+        pat.departing ||
+        pat.scanCooldownRemainingSec > 0
+      ) {
+        continue;
+      }
+      const d = pat.position.distanceTo(this.ship.position);
+      if (d <= PATROL_SCAN_TRIGGER_RANGE_M && d < nearestDist) {
+        nearestDist = d;
+        nearestPatrol = pat;
+      }
+    }
+    if (!nearestPatrol) return;
+
+    const flaggedItems = getInFlightPatrolContraband(this.cargo, nearestPatrol.faction);
+    const standingTier = getFactionStanding(
+      nearestPatrol.faction,
+      this.factionReputation[nearestPatrol.faction] ?? 0
+    ).tierIndex;
+    const hostility = this.factionHostility[nearestPatrol.faction] ?? 0;
+
+    const evalRes = evaluatePatrolScanTrigger({
+      securityLevel: this.currentSystem.securityLevel,
+      bountyHeat: this.bountyHeat,
+      hasContraband: flaggedItems.length > 0,
+      distanceMeters: nearestDist,
+      scanCooldownRemainingSec: this.patrolScanCooldownTimer,
+      patrolCooldownRemainingSec: nearestPatrol.scanCooldownRemainingSec,
+      systemCooldownRemainingSec: this.patrolScanCooldownTimer,
+      newPilotProtected: isNewPilotProtected({
+        systemId: this.currentSystem.id,
+        careerFlightSec: this.careerFlightSec,
+        bountyHeat: this.bountyHeat,
+      }),
+      factionStandingTier: standingTier,
+      factionHostility: hostility,
+      activeHailPresent: Boolean(this.activePatrolScanHail),
+      isDocked: this.isDocked,
+      autoDockActive: this.autoDockActive,
+      isHyperspacing: this.hyperspaceCountdown !== null,
+      rng: this.scanRng,
+    });
+    if (!evalRes.shouldTrigger) return;
+
+    this.triggerPatrolScanHail(nearestPatrol);
+  }
+
+  private updatePatrolCanisterInterception(): void {
+    if (this.patrols.patrols.length === 0 || this.asteroids.canisters.length === 0) return;
+    for (const can of this.asteroids.canisters) {
+      if (can.collected || !can.isIllegal) continue;
+      for (const pat of this.patrols.patrols) {
+        const res = evaluatePatrolCanisterInterception({
+          canisterPos: can.position,
+          isIllegal: Boolean(can.isIllegal),
+          ageSec: can.ageSec,
+          patrolPos: pat.position,
+          patrolDestroyed: pat.destroyed,
+          patrolDeparting: pat.departing,
+        });
+        if (res.shouldIntercept) {
+          this.asteroids.removeCanister(can);
+          this.particles.spawnBurst(can.position, 14, 42, 0xf43f5e, 1.0);
+          this.setAlert(
+            `PATROL CONFISCATED & DESTROYED ${can.name.replace('ILLICIT POD: ', '')} POD`,
+            2.8
+          );
+          break;
+        }
+      }
+    }
+  }
+
   private updateCommercialTrafficSpawns(dt: number): void {
     if (this.isDocked || this.hyperspaceCountdown !== null || this.autoDockActive) return;
     this.commercialSpawnTimer -= dt;
@@ -1987,6 +2331,12 @@ export class SpaceSimEngine {
           bolt.active = false;
           bolt.mesh.visible = false;
           consumed = true;
+          const wasHostile = patrol.hostileToPlayer;
+          const hadActiveHailOnPatrol = this.activePatrolScanHail?.patrolId === patrol.id;
+          this.patrols.setWingHostile(patrol.wingId, true);
+          if (hadActiveHailOnPatrol) {
+            this.resolvePatrolScan('run', false);
+          }
           const pRes = this.patrols.damagePatrol(patrol, this.ship.getLaserDamage());
           if (pRes.destroyed) {
             this.hitstopTimer = 0.05;
@@ -2002,12 +2352,15 @@ export class SpaceSimEngine {
               3.4
             );
           } else {
+            if (!wasHostile && !hadActiveHailOnPatrol) {
+              this.callbacks.onPatrolAttacked?.(patrol.name, patrol.faction);
+            }
             this.audio.playImpact(false);
             const sparkColor = pRes.shieldHit ? 0x38bdf8 : 0xfbbf24;
             this.particles.spawnBurst(bolt.pos, 10, 50, sparkColor, 0.78);
             this.setAlert(
-              `WARNING: CEASE FIRE ON ${getFactionSpec(patrol.faction).shortName.toUpperCase()} PATROL!`,
-              2.4
+              `PATROL HOSTILE: ${getFactionSpec(patrol.faction).shortName.toUpperCase()} WING RETURNING FIRE!`,
+              2.6
             );
           }
           break;
@@ -2165,6 +2518,14 @@ export class SpaceSimEngine {
         this.handleHullImpact(bolt.damage, bolt.pos);
       }
     }
+    for (const bolt of this.patrols.enemyBolts) {
+      if (!bolt.active) continue;
+      if (bolt.pos.distanceTo(this.ship.position) <= 9.5) {
+        bolt.active = false;
+        bolt.mesh.visible = false;
+        this.handleHullImpact(bolt.damage, bolt.pos);
+      }
+    }
   }
 
   private checkProximityWarnings(dt: number): void {
@@ -2246,7 +2607,7 @@ export class SpaceSimEngine {
           can.position,
           10,
           26,
-          isPirateCargo ? 0xf59e0b : 0x34d399,
+          can.isIllegal ? 0xf43f5e : isPirateCargo ? 0xf59e0b : 0x34d399,
           0.9
         );
         this.callbacks.onCanisterCollected(
@@ -2256,11 +2617,34 @@ export class SpaceSimEngine {
           isPirateCargo
         );
         this.setAlert(
-          isPirateCargo
-            ? `SCOOPED ${can.units}t ${can.name.replace('CARGO POD: ', '')}`
-            : `SCOOPED ${can.name} (+${can.bountyCredits.toFixed(1)} Cr)`,
+          can.isIllegal
+            ? `SCOOPED ILLICIT CARGO: ${can.units}t ${can.name.replace('ILLICIT POD: ', '')}`
+            : isPirateCargo
+              ? `SCOOPED ${can.units}t ${can.name.replace('CARGO POD: ', '')}`
+              : `SCOOPED ${can.name} (+${can.bountyCredits.toFixed(1)} Cr)`,
           2.2
         );
+        if (
+          can.isIllegal &&
+          !this.activePatrolScanHail &&
+          !this.isDocked &&
+          !this.autoDockActive &&
+          this.hyperspaceCountdown === null
+        ) {
+          const scoopRes = evaluateIllegalCanisterScoop({
+            isIllegal: true,
+            playerPos: this.ship.position,
+            patrols: this.patrols.patrols.filter((p) => !p.hostileToPlayer),
+          });
+          if (scoopRes.shouldTriggerRescan && scoopRes.witnessingPatrol) {
+            this.cargo[can.commodityId] = (this.cargo[can.commodityId] ?? 0) + can.units;
+            this.cargoUsed += can.units;
+            this.triggerPatrolScanHail(
+              scoopRes.witnessingPatrol,
+              'Illicit Cargo Scoop Detected'
+            );
+          }
+        }
       }
     }
 
@@ -2447,6 +2831,7 @@ export class SpaceSimEngine {
     this.keysHeld.clear();
     this.resetMouseFlightInput();
     this.autoDockActive = false;
+    this.activePatrolScanHail = null;
     this.hullCriticalAnnounced = false;
     this.wasCruiseActive = false;
     this.pirates.reset();
@@ -2904,6 +3289,13 @@ export class SpaceSimEngine {
       docking,
       alertMessage: this.alertMessage,
       activeContracts: [...this.activeContracts],
+      bountyHeat: this.bountyHeat,
+      patrolScanHail: this.activePatrolScanHail
+        ? {
+            ...this.activePatrolScanHail,
+            flaggedItems: [...this.activePatrolScanHail.flaggedItems],
+          }
+        : null,
     });
   }
 

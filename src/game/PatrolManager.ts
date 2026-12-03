@@ -10,9 +10,11 @@ import {
   PATROL_SPAWN_MIN_DIST_M,
   PATROL_TURN_MAX_INTERVAL_SEC,
   PATROL_TURN_MIN_INTERVAL_SEC,
+  PATROL_UNIT_SCAN_COOLDOWN_SEC,
   buildPatrolVesselName,
   getPatrolWingOffset,
 } from './patrols';
+import { computeLeadInterceptPoint } from './combat';
 import type { FactionName } from './types';
 
 export interface PatrolShip {
@@ -35,6 +37,15 @@ export interface PatrolShip {
   age: number;
   maxLifespan: number;
   departing: boolean;
+  hostileToPlayer: boolean;
+  scannedPlayer: boolean;
+  scanCooldownRemainingSec: number;
+  fireTimer: number;
+  fireCooldown: number;
+  laserDamage: number;
+  maneuverMode: 'patrol' | 'attack' | 'breakaway';
+  maneuverTimer: number;
+  strafeSign: number;
   hull: number;
   maxHull: number;
   shield: number;
@@ -44,6 +55,19 @@ export interface PatrolShip {
   shieldRegenDelay: number;
   destroyed: boolean;
 }
+
+export interface PatrolLaserBolt {
+  active: boolean;
+  mesh: THREE.Group;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  life: number;
+  damage: number;
+}
+
+const PATROL_BOLT_POOL_SIZE = 18;
+const PATROL_BOLT_SPEED = 510;
+const PATROL_BOLT_LIFETIME = 2.1;
 
 const _toPlayer = new THREE.Vector3();
 const _desiredDir = new THREE.Vector3();
@@ -62,9 +86,40 @@ const _upAxis = new THREE.Vector3(0, 1, 0);
 export class PatrolManager {
   public readonly group = new THREE.Group();
   public readonly patrols: PatrolShip[] = [];
+  public readonly enemyBolts: PatrolLaserBolt[] = [];
 
   private idCounter = 0;
   private wingCounter = 0;
+  private readonly boltCoreMat = new THREE.MeshBasicMaterial({ color: 0xe0f2fe });
+  private readonly boltGlowMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.82,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+
+  constructor() {
+    const coreGeo = new THREE.BoxGeometry(0.18, 0.18, 8.2);
+    const glowGeo = new THREE.BoxGeometry(0.54, 0.54, 9.0);
+    for (let i = 0; i < PATROL_BOLT_POOL_SIZE; i++) {
+      const boltGroup = new THREE.Group();
+      boltGroup.add(
+        new THREE.Mesh(coreGeo, this.boltCoreMat),
+        new THREE.Mesh(glowGeo, this.boltGlowMat)
+      );
+      boltGroup.visible = false;
+      this.group.add(boltGroup);
+      this.enemyBolts.push({
+        active: false,
+        mesh: boltGroup,
+        pos: new THREE.Vector3(),
+        vel: new THREE.Vector3(),
+        life: 0,
+        damage: 9,
+      });
+    }
+  }
 
   private buildPatrolMesh(faction: FactionName): {
     meshGroup: THREE.Group;
@@ -272,6 +327,15 @@ export class PatrolManager {
         age: 0,
         maxLifespan,
         departing: false,
+        hostileToPlayer: false,
+        scannedPlayer: false,
+        scanCooldownRemainingSec: 0,
+        fireTimer: 0.9,
+        fireCooldown: 0.62,
+        laserDamage: 9,
+        maneuverMode: 'patrol',
+        maneuverTimer: 7,
+        strafeSign: slotIndex % 2 === 0 ? 1 : -1,
         hull: 92,
         maxHull: 92,
         shield: 70,
@@ -286,6 +350,54 @@ export class PatrolManager {
     }
 
     return spawned;
+  }
+
+  public setWingHostile(wingId: string, hostile: boolean): void {
+    for (const p of this.patrols) {
+      if (p.destroyed) continue;
+      if (p.wingId === wingId) {
+        p.hostileToPlayer = hostile;
+        p.departing = false;
+        p.maneuverMode = hostile ? 'attack' : 'patrol';
+        p.maneuverTimer = 7;
+      }
+    }
+  }
+
+  public markWingScanned(wingId: string): void {
+    for (const p of this.patrols) {
+      if (p.wingId === wingId) {
+        p.scannedPlayer = true;
+        p.scanCooldownRemainingSec = PATROL_UNIT_SCAN_COOLDOWN_SEC;
+      }
+    }
+  }
+
+  private firePatrolLaser(patrol: PatrolShip, aimTarget: THREE.Vector3): void {
+    const slot = this.enemyBolts.find((b) => !b.active);
+    if (!slot) return;
+
+    _forward.set(0, 0, -1).applyQuaternion(patrol.quaternion).normalize();
+    _desiredDir.copy(aimTarget).sub(patrol.position).normalize();
+    _desiredDir.x += (Math.random() - 0.5) * 0.04;
+    _desiredDir.y += (Math.random() - 0.5) * 0.04;
+    _desiredDir.z += (Math.random() - 0.5) * 0.04;
+    _desiredDir.normalize();
+
+    slot.active = true;
+    slot.life = 0;
+    slot.damage = patrol.laserDamage;
+    slot.pos.copy(patrol.position).addScaledVector(_forward, 7.5);
+    slot.vel
+      .copy(_desiredDir)
+      .multiplyScalar(PATROL_BOLT_SPEED)
+      .addScaledVector(patrol.velocity, 0.25);
+
+    _lookPoint.copy(slot.pos).add(_desiredDir);
+    _lookMat.lookAt(slot.pos, _lookPoint, _upAxis);
+    slot.mesh.position.copy(slot.pos);
+    slot.mesh.quaternion.setFromRotationMatrix(_lookMat);
+    slot.mesh.visible = true;
   }
 
   public damagePatrol(
@@ -320,7 +432,24 @@ export class PatrolManager {
     return { destroyed: false, shieldHit };
   }
 
-  public update(dt: number, playerPos: THREE.Vector3): void {
+  public update(
+    dt: number,
+    playerPos: THREE.Vector3,
+    playerVel?: THREE.Vector3,
+    onPatrolFire?: () => void
+  ): void {
+    for (const bolt of this.enemyBolts) {
+      if (!bolt.active) continue;
+      bolt.life += dt;
+      if (bolt.life >= PATROL_BOLT_LIFETIME) {
+        bolt.active = false;
+        bolt.mesh.visible = false;
+        continue;
+      }
+      bolt.pos.addScaledVector(bolt.vel, dt);
+      bolt.mesh.position.copy(bolt.pos);
+    }
+
     // Cleanup destroyed vessels and promote surviving wingmen if a leader was lost
     const wingGroups = new Map<string, PatrolShip[]>();
     for (let i = this.patrols.length - 1; i >= 0; i--) {
@@ -349,9 +478,14 @@ export class PatrolManager {
     for (let i = this.patrols.length - 1; i >= 0; i--) {
       const p = this.patrols[i];
       p.age += dt;
+      if (p.scanCooldownRemainingSec > 0) {
+        p.scanCooldownRemainingSec = Math.max(0, p.scanCooldownRemainingSec - dt);
+      }
       p.beaconPhase += dt * p.beaconCadence;
       const pulse = Math.sin(p.beaconPhase) > 0.25 ? 1.0 : 0.22;
-      p.beaconMat.color.setHex(getFactionSpec(p.faction).palette.secondaryGlowHex);
+      p.beaconMat.color.setHex(
+        p.hostileToPlayer ? 0xf43f5e : getFactionSpec(p.faction).palette.secondaryGlowHex
+      );
       p.beaconMat.color.multiplyScalar(pulse);
 
       if (p.hitFlashTimer > 0) {
@@ -371,10 +505,83 @@ export class PatrolManager {
       _toPlayer.copy(playerPos).sub(p.position);
       const dist = _toPlayer.length();
 
-      if (dist > PATROL_DESPAWN_DISTANCE_M || p.age > p.maxLifespan + 35) {
+      if (dist > PATROL_DESPAWN_DISTANCE_M || (!p.hostileToPlayer && p.age > p.maxLifespan + 35)) {
         p.destroyed = true;
         this.group.remove(p.group);
         this.patrols.splice(i, 1);
+        continue;
+      }
+
+      if (p.hostileToPlayer) {
+        const targetVel = playerVel ?? new THREE.Vector3();
+        p.maneuverTimer -= dt;
+        if (p.maneuverMode === 'attack' && (dist < 240 || p.maneuverTimer <= 0)) {
+          p.maneuverMode = 'breakaway';
+          p.maneuverTimer = 2.5;
+          p.strafeSign *= -1;
+        } else if (p.maneuverMode === 'breakaway' && (dist > 780 || p.maneuverTimer <= 0)) {
+          p.maneuverMode = 'attack';
+          p.maneuverTimer = 6.5;
+        }
+
+        _forward.set(0, 0, -1).applyQuaternion(p.quaternion).normalize();
+        _right.set(1, 0, 0).applyQuaternion(p.quaternion).normalize();
+        _up.set(0, 1, 0).applyQuaternion(p.quaternion).normalize();
+
+        if (p.maneuverMode === 'attack') {
+          const lead = computeLeadInterceptPoint({
+            shooterPos: p.position,
+            targetPos: playerPos,
+            targetVel,
+            projectileSpeedMps: PATROL_BOLT_SPEED,
+          });
+          _desiredDir
+            .set(lead.x - p.position.x, lead.y - p.position.y, lead.z - p.position.z)
+            .addScaledVector(_right, p.strafeSign * Math.min(160, dist * 0.14))
+            .normalize();
+        } else {
+          _desiredDir
+            .copy(p.position)
+            .sub(playerPos)
+            .normalize()
+            .addScaledVector(_right, p.strafeSign * 0.8)
+            .addScaledVector(_up, 0.22)
+            .normalize();
+        }
+
+        _lookPoint.copy(p.position).add(_desiredDir);
+        _lookMat.lookAt(p.position, _lookPoint, _upAxis);
+        _targetQuat.setFromRotationMatrix(_lookMat);
+        p.quaternion.slerp(_targetQuat, 1 - Math.exp(-2.45 * dt)).normalize();
+
+        const pursuitSpeed =
+          p.maneuverMode === 'breakaway'
+            ? 215
+            : dist > 1400
+              ? 230
+              : dist > 450
+                ? 202
+                : 162;
+        _forward.set(0, 0, -1).applyQuaternion(p.quaternion).normalize();
+        _desiredVel.copy(_forward).multiplyScalar(pursuitSpeed);
+        p.velocity.lerp(_desiredVel, 1 - Math.exp(-3.1 * dt));
+        p.position.addScaledVector(p.velocity, dt);
+
+        p.fireTimer -= dt;
+        if (p.maneuverMode === 'attack' && dist < 1750 && dist > 120 && p.fireTimer <= 0) {
+          const dirToPlayer = _toPlayer.clone().normalize();
+          if (_forward.dot(dirToPlayer) > 0.88) {
+            p.fireTimer = p.fireCooldown * (0.85 + Math.random() * 0.4);
+            const lead = computeLeadInterceptPoint({
+              shooterPos: p.position,
+              targetPos: playerPos,
+              targetVel,
+              projectileSpeedMps: PATROL_BOLT_SPEED,
+            });
+            this.firePatrolLaser(p, new THREE.Vector3(lead.x, lead.y, lead.z));
+            onPatrolFire?.();
+          }
+        }
         continue;
       }
 
@@ -384,7 +591,6 @@ export class PatrolManager {
       if (isLeader) {
         if (!p.departing && p.age >= p.maxLifespan) {
           p.departing = true;
-          // Angle cleanly away from player to exit sensor range smoothly
           if (dist > 1) {
             p.heading.copy(p.position).sub(playerPos).normalize();
           }
@@ -417,7 +623,6 @@ export class PatrolManager {
         p.velocity.lerp(_desiredVel, 1 - Math.exp(-2.4 * dt));
         p.position.addScaledVector(p.velocity, dt);
       } else {
-        // Wingman tracks formation offset relative to leader's orientation & heading
         p.departing = leader.departing;
         const offset = getPatrolWingOffset(p.slotIndex);
         _right.set(1, 0, 0).applyQuaternion(leader.quaternion).normalize();
@@ -430,7 +635,6 @@ export class PatrolManager {
           .addScaledVector(_up, offset.y)
           .addScaledVector(_forward, -offset.z);
 
-        // Steer slightly ahead of the formation slot so wingmen cruise smoothly alongside leader
         const slotError = _desiredPos.sub(p.position);
         const slotDist = slotError.length();
         _desiredDir
@@ -469,5 +673,9 @@ export class PatrolManager {
       this.group.remove(p.group);
     }
     this.patrols.length = 0;
+    for (const b of this.enemyBolts) {
+      b.active = false;
+      b.mesh.visible = false;
+    }
   }
 }

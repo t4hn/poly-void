@@ -21,10 +21,13 @@ import {
   CARGO_UPGRADE_INCREMENT,
   CARGO_UPGRADE_MAX_TIER,
   COMMODITY_DESCRIPTIONS,
+  getBountyHeatStatus,
   getCargoUsed,
+  getCommodityLegality,
 } from './trading';
 import type {
   CombatRank,
+  CommodityLegality,
   EconomyType,
   FactionName,
   HudSnapshot,
@@ -154,6 +157,8 @@ export interface NexusOverviewData {
     rankProgressPct: number;
     activeContractsCount: number;
     completedContractsCount: number;
+    bountyHeat: number;
+    bountyHeatLabel: 'Clean' | 'Flagged' | 'Wanted' | 'Most Wanted';
     factionStandings: NexusFactionStandingEntry[];
   };
   systemInfo: {
@@ -263,6 +268,7 @@ export interface NexusCargoItem {
   totalWeightTons: number;
   avgCostBasis: number | null;
   totalCostBasis: number | null;
+  legality: CommodityLegality;
   description: string;
 }
 
@@ -362,6 +368,7 @@ export interface NexusDatabaseMarketQuote {
   name: string;
   price: number;
   stock: number;
+  legality: CommodityLegality;
 }
 
 export interface NexusDatabaseSystemEntry {
@@ -502,6 +509,8 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
       rankProgressPct: rankProgress.progressPct,
       activeContractsCount: (trading.activeContracts ?? []).length,
       completedContractsCount: trading.completedContractsCount ?? 0,
+      bountyHeat: getBountyHeatStatus(trading.bountyHeat ?? hud.bountyHeat ?? 0).heat,
+      bountyHeatLabel: getBountyHeatStatus(trading.bountyHeat ?? hud.bountyHeat ?? 0).label,
       factionStandings,
     },
     systemInfo: {
@@ -706,6 +715,9 @@ export function selectNexusCargoManifest(trading: TradingState): NexusCargoManif
         avgCostBasis,
         totalCostBasis:
           avgCostBasis !== null ? Math.round(avgCostBasis * quantity * 10) / 10 : null,
+        legality:
+          marketMeta?.legality ??
+          getCommodityLegality(id, trading.faction, trading.stationArchetype),
         description:
           COMMODITY_DESCRIPTIONS[id] ?? 'Registered orbital cargo container stored in main hold.',
       };
@@ -880,6 +892,7 @@ export function selectNexusDatabase(params: {
           name: base.name,
           price: Math.round((marketRecord.prices[base.id] ?? base.basePrice) * 10) / 10,
           stock: Math.max(0, Math.floor(marketRecord.stocks[base.id] ?? 0)),
+          legality: getCommodityLegality(base.id, sys.faction, sys.stationArchetype),
         }))
       : null;
 

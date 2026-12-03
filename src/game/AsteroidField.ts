@@ -25,6 +25,8 @@ export interface OreCanister {
   commodityId: SalvageCommodityId;
   units: number;
   bountyCredits: number;
+  isIllegal?: boolean;
+  ageSec: number;
   mesh: THREE.Group;
   position: THREE.Vector3;
   vel: THREE.Vector3;
@@ -139,6 +141,12 @@ export class AsteroidField {
     emissive: 0xd97706,
     emissiveIntensity: 0.95,
   });
+  private readonly illicitPodMat = createFlatMaterial(0xf43f5e, {
+    roughness: 0.26,
+    metalness: 0.7,
+    emissive: 0xe11d48,
+    emissiveIntensity: 1.05,
+  });
   private canisterCounter = 0;
 
   constructor(
@@ -231,17 +239,33 @@ export class AsteroidField {
     pos: THREE.Vector3,
     commodityId: SalvageCommodityId,
     units = 1,
-    bountyCredits = 12.0
-  ): void {
+    bountyCredits = 12.0,
+    options?: { isIllegal?: boolean; vel?: THREE.Vector3 }
+  ): OreCanister {
+    const isCoreIllicit =
+      commodityId === 'narcotics' ||
+      commodityId === 'forbidden_relics' ||
+      commodityId === 'encrypted_ai_cores';
+    const isIllegal = Boolean(options?.isIllegal || isCoreIllicit);
     const isPirateCargo =
+      isIllegal ||
       commodityId === 'alloys' ||
       commodityId === 'machinery' ||
-      commodityId === 'luxury_goods';
-    const mat = isPirateCargo ? this.cargoPodMat : this.canisterMat;
+      commodityId === 'luxury_goods' ||
+      commodityId === 'precious_metals' ||
+      commodityId === 'volatile_isotopes' ||
+      commodityId === 'cybernetics' ||
+      commodityId === 'munitions' ||
+      commodityId === 'veil_resonators';
+    const mat = isIllegal
+      ? this.illicitPodMat
+      : isPirateCargo
+        ? this.cargoPodMat
+        : this.canisterMat;
 
     const cg = new THREE.Group();
     const body = new THREE.Mesh(this.canisterBodyGeo, mat);
-    attachFacetOutlines(body, isPirateCargo ? 0x451a03 : 0x052e22, 15, 0.85);
+    attachFacetOutlines(body, isIllegal ? 0x4c0519 : isPirateCargo ? 0x451a03 : 0x052e22, 15, 0.85);
     cg.add(body);
 
     const topCap = new THREE.Mesh(this.canisterCapGeo, mat);
@@ -263,23 +287,42 @@ export class AsteroidField {
       alloys: 'CARGO POD: ALLOYS',
       machinery: 'CARGO POD: MACHINERY',
       luxury_goods: 'CARGO POD: LUXURY GOODS',
+      precious_metals: 'CARGO POD: PRECIOUS METALS',
+      volatile_isotopes: 'CARGO POD: VOLATILE ISOTOPES',
+      cybernetics: 'CARGO POD: CYBERNETICS',
+      munitions: isIllegal ? 'ILLICIT POD: MUNITIONS' : 'CARGO POD: MUNITIONS',
+      veil_resonators: isIllegal ? 'ILLICIT POD: VEIL RESONATORS' : 'CARGO POD: VEIL RESONATORS',
+      narcotics: 'ILLICIT POD: NARCOTICS',
+      forbidden_relics: 'ILLICIT POD: FORBIDDEN RELICS',
+      encrypted_ai_cores: 'ILLICIT POD: ENCRYPTED AI CORES',
     };
 
-    this.canisters.push({
+    const canister: OreCanister = {
       id: `can-${++this.canisterCounter}`,
       name: labelMap[commodityId],
       commodityId,
       units,
       bountyCredits,
+      isIllegal,
+      ageSec: 0,
       mesh: cg,
       position: cg.position,
-      vel: new THREE.Vector3(
-        (Math.random() - 0.5) * 8,
-        (Math.random() - 0.5) * 8,
-        (Math.random() - 0.5) * 8
-      ),
+      vel:
+        options?.vel?.clone() ??
+        new THREE.Vector3(
+          (Math.random() - 0.5) * 8,
+          (Math.random() - 0.5) * 8,
+          (Math.random() - 0.5) * 8
+        ),
       collected: false,
-    });
+    };
+    this.canisters.push(canister);
+    return canister;
+  }
+
+  public removeCanister(can: OreCanister): void {
+    can.collected = true;
+    can.mesh.visible = false;
   }
 
   public damageAsteroid(asteroid: AsteroidEntity, amount: number): boolean {
@@ -313,6 +356,7 @@ export class AsteroidField {
 
     for (const c of this.canisters) {
       if (c.collected) continue;
+      c.ageSec += dt;
       c.mesh.position.addScaledVector(c.vel, dt);
       c.vel.multiplyScalar(Math.max(0, 1 - 0.4 * dt));
       c.mesh.rotation.y += 1.6 * dt;

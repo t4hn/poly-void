@@ -593,14 +593,14 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-2 mb-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3">
                       <div className="rounded bg-[#070a0f] border border-slate-800 p-2.5">
                         <div className="font-mono-tech text-[10px] uppercase text-slate-400">
                           Credits
                         </div>
                         <div
                           data-testid="nexus-pilot-credits"
-                          className="font-mono-tech text-sm font-bold text-amber-300 mt-0.5"
+                          className="font-mono-tech text-sm font-bold text-amber-300 mt-0.5 tabular-nums"
                         >
                           {overview.pilotInfo.credits.toFixed(1)} Cr
                         </div>
@@ -617,9 +617,27 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                         <div className="font-mono-tech text-[10px] uppercase text-slate-400">
                           Contracts
                         </div>
-                        <div className="font-mono-tech text-sm font-bold text-cyan-300 mt-0.5">
+                        <div className="font-mono-tech text-sm font-bold text-cyan-300 mt-0.5 tabular-nums">
                           {overview.pilotInfo.activeContractsCount} Act /{' '}
                           {overview.pilotInfo.completedContractsCount} Done
+                        </div>
+                      </div>
+                      <div className="rounded bg-[#070a0f] border border-slate-800 p-2.5">
+                        <div className="font-mono-tech text-[10px] uppercase text-slate-400">
+                          Customs Heat
+                        </div>
+                        <div
+                          className={`font-mono-tech text-sm font-bold mt-0.5 tabular-nums ${
+                            overview.pilotInfo.bountyHeat >= 60
+                              ? 'text-rose-400'
+                              : overview.pilotInfo.bountyHeat >= 25
+                                ? 'text-amber-300'
+                                : overview.pilotInfo.bountyHeat > 0
+                                  ? 'text-yellow-300'
+                                  : 'text-emerald-300'
+                          }`}
+                        >
+                          {overview.pilotInfo.bountyHeatLabel} ({overview.pilotInfo.bountyHeat})
                         </div>
                       </div>
                     </div>
@@ -930,18 +948,29 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                           {cargoManifest.items.map((item) => (
                             <tr key={item.id} className="hover:bg-slate-900/50">
                               <td className="px-4 py-2.5 font-semibold text-slate-100 whitespace-nowrap">
-                                {item.name}
+                                <div className="flex items-center gap-2">
+                                  <span>{item.name}</span>
+                                  <span
+                                    className={`font-mono-tech text-[9px] uppercase px-1.5 py-0.5 rounded-sm border ${
+                                      item.legality === 'contraband'
+                                        ? 'border-rose-500/50 text-rose-300 bg-rose-500/10'
+                                        : 'border-emerald-500/35 text-emerald-300 bg-emerald-500/10'
+                                    }`}
+                                  >
+                                    {item.legality === 'contraband' ? 'CONTRABAND' : 'LEGAL'}
+                                  </span>
+                                </div>
                               </td>
                               <td className="px-3 py-2.5 font-mono-tech text-[11px] text-cyan-300 whitespace-nowrap">
                                 {item.category}
                               </td>
-                              <td className="px-3 py-2.5 font-mono-tech text-right font-semibold text-slate-100 whitespace-nowrap">
+                              <td className="px-3 py-2.5 font-mono-tech text-right font-semibold text-slate-100 whitespace-nowrap tabular-nums">
                                 {item.quantity} {item.unit}
                               </td>
-                              <td className="px-3 py-2.5 font-mono-tech text-right text-slate-300 whitespace-nowrap">
+                              <td className="px-3 py-2.5 font-mono-tech text-right text-slate-300 whitespace-nowrap tabular-nums">
                                 {item.totalWeightTons} t
                               </td>
-                              <td className="px-3 py-2.5 font-mono-tech text-right whitespace-nowrap">
+                              <td className="px-3 py-2.5 font-mono-tech text-right whitespace-nowrap tabular-nums">
                                 {item.avgCostBasis !== null ? (
                                   <span className="text-amber-300">
                                     {item.avgCostBasis.toFixed(1)} Cr/t
@@ -1434,14 +1463,21 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                               Logged Commodity Market
                             </div>
                             {inspectedSystem.marketQuotes ? (
-                              <div className="rounded bg-[#070a0f] border border-slate-800 divide-y divide-slate-800/80">
+                              <div className="max-h-56 overflow-y-auto rounded bg-[#070a0f] border border-slate-800 divide-y divide-slate-800/80">
                                 {inspectedSystem.marketQuotes.map((q) => (
                                   <div
                                     key={q.id}
-                                    className="flex items-center justify-between px-3 py-1.5 font-mono-tech text-[11px]"
+                                    className="flex items-center justify-between gap-2 px-3 py-1.5 font-mono-tech text-[11px]"
                                   >
-                                    <span className="text-slate-200">{q.name}</span>
-                                    <span className="text-slate-300">
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span className="text-slate-200 truncate">{q.name}</span>
+                                      {q.legality === 'contraband' && (
+                                        <span className="text-[9px] uppercase px-1 py-0.5 rounded-sm border border-rose-500/45 text-rose-300 bg-rose-500/10 shrink-0">
+                                          BANNED
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="text-slate-300 shrink-0 tabular-nums">
                                       <strong className="text-amber-300">
                                         {q.price.toFixed(1)} Cr
                                       </strong>{' '}
