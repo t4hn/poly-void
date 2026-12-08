@@ -1214,6 +1214,34 @@ export const GameHud: React.FC<GameHudProps> = ({
               </span>
             </div>
 
+            {/* Customs Outpost Target Readout */}
+            {target?.structureId === 'customs_outpost' && (
+              <div
+                data-testid="hud-outpost-info"
+                className="mt-2 pt-1.5 border-t border-sky-500/35 space-y-1 font-mono-tech text-[10px]"
+              >
+                <div className="flex justify-between items-center gap-2">
+                  <span className="text-slate-400">TYPE</span>
+                  <span className="text-sky-200 font-semibold">CUSTOMS OUTPOST</span>
+                </div>
+                {target.faction && (
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-slate-400">AUTHORITY</span>
+                    <span
+                      className="font-semibold truncate"
+                      style={{ color: getFactionSpec(target.faction).badgeColorCss }}
+                    >
+                      {target.faction}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between items-center gap-2">
+                  <span className="text-slate-400">SERVICES</span>
+                  <span className="text-amber-300 font-semibold">WARRANT DESK</span>
+                </div>
+              </div>
+            )}
+
             {/* Hostile Pirate Shield / Hull / Bounty Readout */}
             {target?.kind === 'pirate' && (
               <div
@@ -1446,7 +1474,7 @@ export const GameHud: React.FC<GameHudProps> = ({
 
             <div className="mt-2 pt-2 border-t border-slate-700/60">
               <div className="flex items-center justify-between text-[10px] font-mono-tech tracking-wider text-slate-400 uppercase mb-1">
-                <span>Docking Bay</span>
+                <span>{hud.dockingTargetName ? `${hud.dockingTargetName} Bay` : 'Docking Bay'}</span>
                 <span>{formatDistance(docking.distanceMeters)}</span>
               </div>
               <div

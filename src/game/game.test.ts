@@ -86,6 +86,7 @@ import {
   SMUGGLING_BALANCE_CONFIG,
   createInitialTradingState,
   createStationMarket,
+  createVisitedMarketRecord,
   buyCommodity,
   buyMaxCommodity,
   sellCommodity,
@@ -135,6 +136,7 @@ import {
   loadGameResultFromStorage,
   readSavedSectorSeed,
   restoreSaveWithStatus,
+  serializeSaveState,
   clearSavedGame,
   saveSettingsToStorage,
   loadSettingsFromStorage,
@@ -244,11 +246,22 @@ import {
 import {
   DEFAULT_STATION_STRUCTURE_ID,
   STATION_STRUCTURES,
+  STRUCTURE_REGISTRY,
   getStationServices,
   getStationStructureSpec,
   hasStationService,
   resolveStationStructureId,
 } from './stationServices';
+import {
+  OUTPOST_CONFIG,
+  getCustomsOutpostDisplayName,
+  getSystemOutpostPlacement,
+  getSystemStructures,
+  hasCustomsOutpost,
+  isInsideCustomsZone,
+  isOutpostPositionSafe,
+  resolveDockedStructureForSystem,
+} from './systemStructures';
 import {
   buildContractsBoardView,
   buildMarketExchangeView,
@@ -4980,24 +4993,1276 @@ test('Phase 2 pure concourse view builders handle market filters, Freeport split
   }
 });
 
+test('Trading characterization: market generation produces exact literal prices, stock, trends, legality, and specialty notes across 5 systems', () => {
+  const sector = generateGalaxySector(1984);
+  const expectedBySystem: ReadonlyArray<{
+    id: string;
+    name: string;
+    economy: string;
+    techLevel: number;
+    faction: FactionName;
+    archetype: StationArchetype;
+    securityLevel: string;
+    rows: ReadonlyArray<readonly [string, number, number, string, string, string | null]>;
+  }> = [
+    {
+      id: 'sys-24',
+      name: 'Ophiuchi',
+      economy: 'Rich Industrial',
+      techLevel: 9,
+      faction: 'The Terran Directorate',
+      archetype: 'coriolis',
+      securityLevel: 'High Security',
+      rows: [
+        ['food', 22.4, 11, 'up', 'legal', null],
+        ['textiles', 28.2, 6, 'up', 'legal', null],
+        ['medical_supplies', 76.5, 2, 'up', 'legal', 'Fleet Medical Contract'],
+        ['minerals', 34.6, 7, 'up', 'legal', null],
+        ['alloys', 31.9, 33, 'down', 'legal', null],
+        ['precious_metals', 190.2, 4, 'up', 'legal', 'Directorate Treasury Demand'],
+        ['volatile_isotopes', 69.1, 11, 'down', 'legal', null],
+        ['machinery', 40.2, 31, 'down', 'legal', null],
+        ['cybernetics', 123.4, 31, 'down', 'legal', null],
+        ['munitions', 63.8, 0, 'down', 'contraband', null],
+        ['computers', 71.4, 26, 'down', 'legal', null],
+        ['luxury_goods', 147.4, 20, 'flat', 'legal', null],
+        ['elysian_vintages', 206, 7, 'up', 'legal', 'Orbital Diplomatic Demand'],
+        ['veil_resonators', 235.9, 0, 'up', 'contraband', null],
+        ['narcotics', 395, 0, 'up', 'contraband', null],
+        ['encrypted_ai_cores', 245.9, 0, 'flat', 'contraband', null],
+        ['forbidden_relics', 404.6, 0, 'up', 'contraband', null],
+      ],
+    },
+    {
+      id: 'sys-15',
+      name: 'Kaelen',
+      economy: 'Rich Industrial',
+      techLevel: 8,
+      faction: 'The Veil',
+      archetype: 'torus',
+      securityLevel: 'Medium Security',
+      rows: [
+        ['food', 22.8, 10, 'up', 'legal', null],
+        ['textiles', 29.3, 2, 'up', 'legal', null],
+        ['medical_supplies', 56.9, 12, 'flat', 'legal', null],
+        ['minerals', 35.4, 10, 'up', 'legal', null],
+        ['alloys', 34.4, 30, 'down', 'legal', null],
+        ['precious_metals', 150.8, 2, 'up', 'legal', null],
+        ['volatile_isotopes', 72, 14, 'down', 'legal', null],
+        ['machinery', 45.3, 33, 'down', 'legal', null],
+        ['cybernetics', 109.7, 27, 'down', 'legal', null],
+        ['munitions', 69.3, 23, 'down', 'legal', null],
+        ['computers', 71.5, 30, 'down', 'legal', 'Harmonic Surplus'],
+        ['luxury_goods', 135.9, 19, 'flat', 'legal', null],
+        ['elysian_vintages', 183.8, 3, 'up', 'legal', null],
+        ['veil_resonators', 169.4, 24, 'down', 'legal', 'Veil Array Synthesis'],
+        ['narcotics', 363.4, 0, 'up', 'contraband', null],
+        ['encrypted_ai_cores', 183.8, 22, 'down', 'legal', 'Veil Enclave Source'],
+        ['forbidden_relics', 514.2, 4, 'up', 'legal', 'Veil Collector Premium'],
+      ],
+    },
+    {
+      id: 'sys-0',
+      name: 'Altair Prime',
+      economy: 'Rich Industrial',
+      techLevel: 9,
+      faction: 'The Elysian Commonwealth',
+      archetype: 'biosphere',
+      securityLevel: 'High Security',
+      rows: [
+        ['food', 22.1, 11, 'up', 'legal', 'Commons Subsidy'],
+        ['textiles', 26.6, 5, 'up', 'legal', null],
+        ['medical_supplies', 53.5, 10, 'flat', 'legal', 'Biosphere Surplus'],
+        ['minerals', 37.3, 8, 'up', 'legal', null],
+        ['alloys', 28.6, 32, 'down', 'legal', null],
+        ['precious_metals', 162.2, 3, 'up', 'legal', null],
+        ['volatile_isotopes', 77.3, 0, 'down', 'contraband', null],
+        ['machinery', 35.1, 32, 'down', 'legal', null],
+        ['cybernetics', 120.2, 0, 'down', 'contraband', null],
+        ['munitions', 72.7, 0, 'down', 'contraband', null],
+        ['computers', 64.1, 27, 'down', 'legal', null],
+        ['luxury_goods', 144.8, 20, 'flat', 'legal', null],
+        ['elysian_vintages', 125.8, 28, 'down', 'legal', 'Elysian Reserve Export'],
+        ['veil_resonators', 219.7, 10, 'up', 'legal', null],
+        ['narcotics', 390.3, 0, 'up', 'contraband', null],
+        ['encrypted_ai_cores', 273, 0, 'flat', 'contraband', null],
+        ['forbidden_relics', 380.8, 0, 'up', 'contraband', null],
+      ],
+    },
+    {
+      id: 'sys-23',
+      name: 'Teorge',
+      economy: 'Mining',
+      techLevel: 8,
+      faction: 'The Auroran Assembly',
+      archetype: 'refinery',
+      securityLevel: 'Low Security',
+      rows: [
+        ['food', 23.3, 6, 'up', 'legal', null],
+        ['textiles', 27.2, 11, 'up', 'legal', null],
+        ['medical_supplies', 70.3, 4, 'up', 'legal', null],
+        ['minerals', 16.3, 23, 'down', 'legal', null],
+        ['alloys', 30.2, 31, 'down', 'legal', null],
+        ['precious_metals', 60.3, 32, 'down', 'legal', 'Foundry Extraction Export'],
+        ['volatile_isotopes', 49.4, 24, 'down', 'legal', 'Refinery Isotope Surplus'],
+        ['machinery', 73.3, 12, 'up', 'legal', 'Assembly Heavy Output'],
+        ['cybernetics', 232.8, 10, 'up', 'legal', 'Foundry Augmentation Demand'],
+        ['munitions', 114.5, 8, 'up', 'legal', null],
+        ['computers', 110.1, 2, 'up', 'legal', null],
+        ['luxury_goods', 175.7, 6, 'up', 'legal', null],
+        ['elysian_vintages', 200, 11, 'up', 'legal', null],
+        ['veil_resonators', 220.5, 14, 'up', 'legal', null],
+        ['narcotics', 382, 0, 'up', 'contraband', null],
+        ['encrypted_ai_cores', 403, 0, 'up', 'contraband', null],
+        ['forbidden_relics', 209.3, 0, 'down', 'contraband', null],
+      ],
+    },
+    {
+      id: 'sys-2',
+      name: 'Zediso',
+      economy: 'Poor Industrial',
+      techLevel: 5,
+      faction: 'The Unaligned',
+      archetype: 'freeport',
+      securityLevel: 'Anarchy',
+      rows: [
+        ['food', 21.4, 2, 'up', 'legal', null],
+        ['textiles', 26.9, 13, 'up', 'legal', null],
+        ['medical_supplies', 60.7, 20, 'up', 'legal', null],
+        ['minerals', 32.4, 16, 'up', 'legal', null],
+        ['alloys', 36.4, 23, 'down', 'legal', null],
+        ['precious_metals', 102.1, 16, 'flat', 'legal', null],
+        ['volatile_isotopes', 75.7, 20, 'flat', 'legal', null],
+        ['machinery', 54.9, 26, 'down', 'legal', null],
+        ['cybernetics', 128.9, 11, 'flat', 'legal', null],
+        ['munitions', 66.4, 31, 'down', 'legal', 'Corsair Armory Surplus'],
+        ['computers', 95.1, 19, 'flat', 'legal', null],
+        ['luxury_goods', 136.4, 11, 'flat', 'legal', null],
+        ['elysian_vintages', 192.6, 12, 'up', 'legal', null],
+        ['veil_resonators', 242, 20, 'flat', 'legal', null],
+        ['narcotics', 159.9, 20, 'down', 'legal', 'Freeport Black-Market Hub'],
+        ['encrypted_ai_cores', 455.4, 4, 'up', 'legal', 'Freeport Black-Market Fence'],
+        ['forbidden_relics', 243, 19, 'down', 'legal', 'Freeport Black-Market Hub'],
+      ],
+    },
+  ];
 
+  for (const spec of expectedBySystem) {
+    const sys = sector.find((s) => s.id === spec.id)!;
+    assert.equal(sys.name, spec.name);
+    assert.equal(sys.economy, spec.economy);
+    assert.equal(sys.techLevel, spec.techLevel);
+    assert.equal(sys.faction, spec.faction);
+    assert.equal(sys.stationArchetype, spec.archetype);
+    assert.equal(sys.securityLevel, spec.securityLevel);
+    const market = createStationMarket(sys, 1);
+    assert.deepEqual(
+      market.map((m) => [m.id, m.price, m.stock, m.trend, m.legality, m.specialtyNote ?? null]),
+      spec.rows,
+      `Market mismatch for ${spec.name}`
+    );
+  }
+});
 
+test('Trading characterization: getCommodityLegality matches exact 17x7 faction matrix and Freeport overrides', () => {
+  const expectedBannedByFaction: Record<FactionName, readonly string[]> = {
+    'The Terran Directorate': [
+      'munitions',
+      'veil_resonators',
+      'narcotics',
+      'encrypted_ai_cores',
+      'forbidden_relics',
+    ],
+    'The Auroran Assembly': ['narcotics', 'encrypted_ai_cores', 'forbidden_relics'],
+    'The Veil': ['narcotics'],
+    'The Elysian Commonwealth': [
+      'volatile_isotopes',
+      'cybernetics',
+      'munitions',
+      'narcotics',
+      'encrypted_ai_cores',
+      'forbidden_relics',
+    ],
+    'The Corellian Bloc': ['narcotics', 'encrypted_ai_cores', 'forbidden_relics'],
+    'The Reach Federation': [
+      'munitions',
+      'veil_resonators',
+      'narcotics',
+      'encrypted_ai_cores',
+      'forbidden_relics',
+    ],
+    'The Unaligned': [],
+  };
 
+  assert.equal(BASE_COMMODITIES.length, 17);
+  for (const faction of CANONICAL_FACTIONS) {
+    const expectedSet = new Set(expectedBannedByFaction[faction]);
+    for (const comm of BASE_COMMODITIES) {
+      assert.equal(
+        getCommodityLegality(comm.id, faction, 'coriolis'),
+        expectedSet.has(comm.id) ? 'contraband' : 'legal',
+        `${faction} x ${comm.id}`
+      );
+      assert.equal(
+        getCommodityLegality(comm.id, faction, 'freeport'),
+        'legal',
+        `Freeport override for ${faction} x ${comm.id}`
+      );
+    }
+  }
+});
 
+test('Trading characterization: buy, buyMax, and sell preserve exact credits, stock, and weighted-average cost basis', () => {
+  const sector = generateGalaxySector(1984);
+  const ophiuchi = sector.find((s) => s.id === 'sys-24')!;
+  const zediso = sector.find((s) => s.id === 'sys-2')!;
 
+  const startState: TradingState = { ...createInitialTradingState(ophiuchi), credits: 1000 };
+  const b1 = buyCommodity(startState, 'food', 4);
+  assert.equal(b1.ok, true);
+  assert.equal(b1.state.credits, 910.4);
+  assert.equal(b1.state.cargo.food, 4);
+  assert.equal(b1.state.avgCostBasis.food, 22.4);
+  assert.equal(b1.state.market.find((m) => m.id === 'food')?.stock, 7);
 
+  const repricedState: TradingState = {
+    ...b1.state,
+    market: b1.state.market.map((m) => (m.id === 'food' ? { ...m, price: m.price + 5.0 } : m)),
+  };
+  const b2 = buyCommodity(repricedState, 'food', 6);
+  assert.equal(b2.ok, true);
+  assert.equal(b2.state.credits, 746);
+  assert.equal(b2.state.cargo.food, 10);
+  assert.equal(b2.state.avgCostBasis.food, 25.4);
 
+  const bMax = buyMaxCommodity(b2.state, 'textiles');
+  assert.equal(bMax.ok, true);
+  assert.equal(bMax.quantityBought, 6);
+  assert.equal(bMax.state.credits, 576.8);
+  assert.equal(bMax.state.cargo.textiles, 6);
+  assert.equal(bMax.state.avgCostBasis.textiles, 28.2);
 
+  const sellPart = sellCommodity(
+    { ...bMax.state, market: createStationMarket(zediso, 1) },
+    'food',
+    5
+  );
+  assert.equal(sellPart.ok, true);
+  assert.equal(sellPart.revenue, 107);
+  assert.equal(sellPart.netProfit, -20);
+  assert.equal(sellPart.state.credits, 683.8);
+  assert.equal(sellPart.state.cargo.food, 5);
+  assert.equal(sellPart.state.avgCostBasis.food, 25.4);
 
+  const sellAll = sellCommodity(sellPart.state, 'food', 5);
+  assert.equal(sellAll.ok, true);
+  assert.equal(sellAll.revenue, 107);
+  assert.equal(sellAll.netProfit, -20);
+  assert.equal(sellAll.state.credits, 790.8);
+  assert.equal('food' in sellAll.state.cargo, false);
+  assert.equal('food' in sellAll.state.avgCostBasis, false);
+});
 
+test('Trading characterization: patrol scan probability, fines, and all four hail resolutions match exact literal values across heat tiers', () => {
+  const sector = generateGalaxySector(1984);
+  const ophiuchi = sector.find((s) => s.id === 'sys-24')!;
 
+  const expectedProbs = [
+    { heat: 0, highClean: 0.06, highContra: 0.34, medContra: 0.31, lowContraHostile: 0.366 },
+    { heat: 20, highClean: 0.15, highContra: 0.43, medContra: 0.4, lowContraHostile: 0.477 },
+    { heat: 40, highClean: 0.24, highContra: 0.52, medContra: 0.49, lowContraHostile: 0.589 },
+    { heat: 75, highClean: 0.397, highContra: 0.678, medContra: 0.648, lowContraHostile: 0.78 },
+  ] as const;
 
+  for (const row of expectedProbs) {
+    assert.equal(getPatrolScanTriggerProbability('High Security', row.heat, false), row.highClean);
+    assert.equal(getPatrolScanTriggerProbability('High Security', row.heat, true), row.highContra);
+    assert.equal(getPatrolScanTriggerProbability('Medium Security', row.heat, true), row.medContra);
+    assert.equal(
+      getPatrolScanTriggerProbability('Low Security', row.heat, true, {
+        standingTier: 0,
+        hostility: 40,
+      }),
+      row.lowContraHostile
+    );
+  }
 
+  const cargoContra = { narcotics: 4, food: 2 };
+  const flaggedDir = getInFlightPatrolContraband(cargoContra, 'The Terran Directorate');
+  const expectedFines = [
+    {
+      heat: 0,
+      high: { estimatedFineCr: 480.2, heatDeltaIfCaught: 2, cooperationFineCr: 76.8 },
+      med: { estimatedFineCr: 314.6, heatDeltaIfCaught: 2, cooperationFineCr: 50.3 },
+      low: { estimatedFineCr: 215.3, heatDeltaIfCaught: 2, cooperationFineCr: 34.4 },
+      clean: { estimatedFineCr: 0, heatDeltaIfCaught: 0, cooperationFineCr: 0 },
+    },
+    {
+      heat: 20,
+      high: { estimatedFineCr: 741.2, heatDeltaIfCaught: 2, cooperationFineCr: 272.6 },
+      med: { estimatedFineCr: 485.6, heatDeltaIfCaught: 2, cooperationFineCr: 178.6 },
+      low: { estimatedFineCr: 332.3, heatDeltaIfCaught: 2, cooperationFineCr: 122.2 },
+      clean: { estimatedFineCr: 261, heatDeltaIfCaught: -18, cooperationFineCr: 195.8 },
+    },
+    {
+      heat: 40,
+      high: { estimatedFineCr: 1002.2, heatDeltaIfCaught: 2, cooperationFineCr: 468.3 },
+      med: { estimatedFineCr: 656.6, heatDeltaIfCaught: 2, cooperationFineCr: 306.8 },
+      low: { estimatedFineCr: 449.3, heatDeltaIfCaught: 2, cooperationFineCr: 209.9 },
+      clean: { estimatedFineCr: 522, heatDeltaIfCaught: -18, cooperationFineCr: 391.5 },
+    },
+    {
+      heat: 75,
+      high: { estimatedFineCr: 1459, heatDeltaIfCaught: 2, cooperationFineCr: 810.9 },
+      med: { estimatedFineCr: 955.9, heatDeltaIfCaught: 2, cooperationFineCr: 531.3 },
+      low: { estimatedFineCr: 654, heatDeltaIfCaught: 2, cooperationFineCr: 363.5 },
+      clean: { estimatedFineCr: 978.8, heatDeltaIfCaught: -18, cooperationFineCr: 734.1 },
+    },
+  ] as const;
 
+  for (const row of expectedFines) {
+    assert.deepEqual(computePatrolScanFine(flaggedDir, row.heat, 'High Security'), row.high);
+    assert.deepEqual(computePatrolScanFine(flaggedDir, row.heat, 'Medium Security'), row.med);
+    assert.deepEqual(computePatrolScanFine(flaggedDir, row.heat, 'Low Security'), row.low);
+    assert.deepEqual(computePatrolScanFine([], row.heat, 'High Security'), row.clean);
+  }
 
+  const expectedOutcomes = [
+    {
+      heat: 0,
+      comply: { finePaid: 76.8, confiscatedTons: 4, heatDelta: 2, repDelta: -3, finalHeat: 2, credits: 4923.2 },
+      dump: { heatDelta: 8, finalHeat: 8 },
+      pay: { finePaid: 480.2, heatDelta: 0, finalHeat: 0, credits: 4519.8 },
+      run: { heatDelta: 28, repDelta: -8, finalHeat: 28, hostility: 16 },
+      runTimedOut: { heatDelta: 28, finalHeat: 28 },
+    },
+    {
+      heat: 20,
+      comply: { finePaid: 272.6, confiscatedTons: 4, heatDelta: 2, repDelta: -3, finalHeat: 22, credits: 4727.4 },
+      dump: { heatDelta: 8, finalHeat: 28 },
+      pay: { finePaid: 741.2, heatDelta: 0, finalHeat: 20, credits: 4258.8 },
+      run: { heatDelta: 28, repDelta: -8, finalHeat: 48, hostility: 16 },
+      runTimedOut: { heatDelta: 28, finalHeat: 48 },
+    },
+    {
+      heat: 40,
+      comply: { finePaid: 468.3, confiscatedTons: 4, heatDelta: 2, repDelta: -3, finalHeat: 42, credits: 4531.7 },
+      dump: { heatDelta: 8, finalHeat: 48 },
+      pay: { finePaid: 1002.2, heatDelta: 0, finalHeat: 40, credits: 3997.8 },
+      run: { heatDelta: 28, repDelta: -8, finalHeat: 68, hostility: 16 },
+      runTimedOut: { heatDelta: 0, finalHeat: 40 },
+    },
+  ] as const;
 
+  for (const row of expectedOutcomes) {
+    const base: TradingState = {
+      ...createInitialTradingState(ophiuchi),
+      credits: 5000,
+      cargo: { ...cargoContra },
+      avgCostBasis: { narcotics: 200, food: 12 },
+      bountyHeat: row.heat,
+    };
 
+    const comply = resolvePatrolScanAction(base, 'comply', 'The Terran Directorate', 'High Security');
+    assert.equal(comply.ok, true);
+    assert.equal(comply.hostile, false);
+    assert.equal(comply.finePaid, row.comply.finePaid);
+    assert.equal(comply.confiscatedTons, row.comply.confiscatedTons);
+    assert.equal(comply.heatDelta, row.comply.heatDelta);
+    assert.equal(comply.factionRepDelta, row.comply.repDelta);
+    assert.equal(comply.state.bountyHeat, row.comply.finalHeat);
+    assert.equal(comply.state.credits, row.comply.credits);
 
+    const dump = resolvePatrolScanAction(base, 'dump', 'The Terran Directorate', 'High Security');
+    assert.equal(dump.ok, true);
+    assert.equal(dump.hostile, false);
+    assert.deepEqual(dump.dumpedItems, [{ commodityId: 'narcotics', quantity: 4 }]);
+    assert.equal(dump.heatDelta, row.dump.heatDelta);
+    assert.equal(dump.state.bountyHeat, row.dump.finalHeat);
+    assert.equal(dump.state.cargo.food, 2);
 
+    const pay = resolvePatrolScanAction(base, 'pay_fine', 'The Terran Directorate', 'High Security');
+    assert.equal(pay.ok, true);
+    assert.equal(pay.hostile, false);
+    assert.equal(pay.finePaid, row.pay.finePaid);
+    assert.equal(pay.heatDelta, row.pay.heatDelta);
+    assert.equal(pay.state.bountyHeat, row.pay.finalHeat);
+    assert.equal(pay.state.credits, row.pay.credits);
+    assert.equal(pay.state.cargo.narcotics, 4);
 
+    const run = resolvePatrolScanAction(base, 'run', 'The Terran Directorate', 'High Security');
+    assert.equal(run.ok, true);
+    assert.equal(run.hostile, true);
+    assert.equal(run.heatDelta, row.run.heatDelta);
+    assert.equal(run.factionRepDelta, row.run.repDelta);
+    assert.equal(run.state.bountyHeat, row.run.finalHeat);
+    assert.equal(run.state.factionHostility?.['The Terran Directorate'], row.run.hostility);
 
+    const runTimedOut = resolvePatrolScanAction(
+      base,
+      'run',
+      'The Terran Directorate',
+      'High Security',
+      { timedOut: true }
+    );
+    assert.equal(runTimedOut.heatDelta, row.runTimedOut.heatDelta);
+    assert.equal(runTimedOut.state.bountyHeat, row.runTimedOut.finalHeat);
+  }
+});
+
+test('Trading characterization: bounty heat status and station clearance match exact costs and hostility relief at lawful vs Freeport stations', () => {
+  const sector = generateGalaxySector(1984);
+  const ophiuchi = sector.find((s) => s.id === 'sys-24')!;
+  const zediso = sector.find((s) => s.id === 'sys-2')!;
+
+  const cases = [
+    {
+      heat: 0,
+      lawfulStatus: { heat: 0, label: 'Clean' as const, clearanceCost: 0 },
+      freeportStatus: { heat: 0, label: 'Clean' as const, clearanceCost: 0 },
+      clrL: { ok: false, cost: 0, credits: 10000, heat: 0, hostility: 35 },
+      clrF: { ok: false, cost: 0, credits: 10000, heat: 0, hostility: 35 },
+    },
+    {
+      heat: 12,
+      lawfulStatus: { heat: 12, label: 'Flagged' as const, clearanceCost: 445 },
+      freeportStatus: { heat: 12, label: 'Flagged' as const, clearanceCost: 320 },
+      clrL: { ok: true, cost: 445, credits: 9555, heat: 0, hostility: 10 },
+      clrF: { ok: true, cost: 320, credits: 9680, heat: 0, hostility: 25 },
+    },
+    {
+      heat: 35,
+      lawfulStatus: { heat: 35, label: 'Wanted' as const, clearanceCost: 1684 },
+      freeportStatus: { heat: 35, label: 'Wanted' as const, clearanceCost: 1212 },
+      clrL: { ok: true, cost: 1684, credits: 8316, heat: 0, hostility: 10 },
+      clrF: { ok: true, cost: 1212, credits: 8788, heat: 0, hostility: 25 },
+    },
+    {
+      heat: 70,
+      lawfulStatus: { heat: 70, label: 'Most Wanted' as const, clearanceCost: 4685 },
+      freeportStatus: { heat: 70, label: 'Most Wanted' as const, clearanceCost: 3373 },
+      clrL: { ok: true, cost: 4685, credits: 5315, heat: 0, hostility: 10 },
+      clrF: { ok: true, cost: 3373, credits: 6627, heat: 0, hostility: 25 },
+    },
+  ];
+
+  for (const c of cases) {
+    assert.deepEqual(getBountyHeatStatus(c.heat, false), c.lawfulStatus);
+    assert.deepEqual(getBountyHeatStatus(c.heat, true), c.freeportStatus);
+
+    const initL = createInitialTradingState(ophiuchi);
+    const clrL = clearBountyHeatAtStation(
+      {
+        ...initL,
+        credits: 10000,
+        bountyHeat: c.heat,
+        factionHostility: { ...initL.factionHostility, [ophiuchi.faction]: 35 },
+      },
+      ophiuchi
+    );
+    assert.deepEqual(
+      {
+        ok: clrL.ok,
+        cost: clrL.cost,
+        credits: clrL.state.credits,
+        heat: clrL.state.bountyHeat,
+        hostility: clrL.state.factionHostility?.[ophiuchi.faction],
+      },
+      c.clrL
+    );
+
+    const initF = createInitialTradingState(zediso);
+    const clrF = clearBountyHeatAtStation(
+      {
+        ...initF,
+        credits: 10000,
+        bountyHeat: c.heat,
+        factionHostility: { ...initF.factionHostility, [zediso.faction]: 35 },
+      },
+      zediso
+    );
+    assert.deepEqual(
+      {
+        ok: clrF.ok,
+        cost: clrF.cost,
+        credits: clrF.state.credits,
+        heat: clrF.state.bountyHeat,
+        hostility: clrF.state.factionHostility?.[zediso.faction],
+      },
+      c.clrF
+    );
+  }
+});
+
+test('Trading characterization: computeRouteLegalRisk, getSystemTradeHints, and computeTradeMemoryAdvice match exact literal summaries', () => {
+  const sector = generateGalaxySector(1984);
+  const ophiuchi = sector.find((s) => s.id === 'sys-24')!;
+  const kaelen = sector.find((s) => s.id === 'sys-15')!;
+  const altair = sector.find((s) => s.id === 'sys-0')!;
+  const teorge = sector.find((s) => s.id === 'sys-23')!;
+  const zediso = sector.find((s) => s.id === 'sys-2')!;
+
+  assert.deepEqual(computeRouteLegalRisk(ophiuchi, { narcotics: 4 }, 10), {
+    scanChancePct: 39,
+    riskTier: 'High',
+    bannedHeldItems: [
+      { commodityId: 'narcotics', commodityName: 'Narcotics', quantity: 4, estimatedValue: 1040 },
+    ],
+    estimatedFineCr: 610.7,
+    heatImpactIfCaught: 2,
+    isFreeportDest: false,
+  });
+
+  assert.deepEqual(computeRouteLegalRisk(kaelen, { encrypted_ai_cores: 3, narcotics: 2 }, 30), {
+    scanChancePct: 45,
+    riskTier: 'High',
+    bannedHeldItems: [
+      { commodityId: 'narcotics', commodityName: 'Narcotics', quantity: 2, estimatedValue: 520 },
+    ],
+    estimatedFineCr: 413.8,
+    heatImpactIfCaught: 2,
+    isFreeportDest: false,
+  });
+
+  assert.deepEqual(computeRouteLegalRisk(zediso, { narcotics: 5 }, 0), {
+    scanChancePct: 1,
+    riskTier: 'Low',
+    bannedHeldItems: [],
+    estimatedFineCr: 0,
+    heatImpactIfCaught: 0,
+    isFreeportDest: true,
+  });
+
+  assert.deepEqual(
+    computeRouteLegalRisk(altair, { food: 10 }, 0, {
+      commodityId: 'volatile_isotopes',
+      quantity: 3,
+    }),
+    {
+      scanChancePct: 34,
+      riskTier: 'High',
+      bannedHeldItems: [
+        {
+          commodityId: 'volatile_isotopes',
+          commodityName: 'Volatile Isotopes',
+          quantity: 3,
+          estimatedValue: 252,
+        },
+      ],
+      estimatedFineCr: 159.5,
+      heatImpactIfCaught: 2,
+      isFreeportDest: false,
+    }
+  );
+
+  assert.deepEqual(
+    getSystemTradeHints(ophiuchi, { food: 4, narcotics: 2 }, { food: 10, narcotics: 200 }),
+    {
+      bestExports: [
+        { id: 'machinery', name: 'Machinery', estimatedPrice: 40.2, factor: 0.62, legality: 'legal' },
+        { id: 'alloys', name: 'Alloys', estimatedPrice: 31.9, factor: 0.7, legality: 'legal' },
+        { id: 'computers', name: 'Computers', estimatedPrice: 71.4, factor: 0.78, legality: 'legal' },
+      ],
+      highDemand: [
+        { id: 'food', name: 'Food', estimatedPrice: 22.4, factor: 1.42, legality: 'legal' },
+        {
+          id: 'precious_metals',
+          name: 'Precious Metals',
+          estimatedPrice: 190.2,
+          factor: 1.3,
+          legality: 'legal',
+          specialtyNote: 'Directorate Treasury Demand',
+        },
+        { id: 'minerals', name: 'Minerals', estimatedPrice: 34.6, factor: 1.26, legality: 'legal' },
+      ],
+      cargoQuotes: [
+        {
+          id: 'narcotics',
+          name: 'Narcotics',
+          quantity: 2,
+          avgCost: 200,
+          estimatedPrice: 395,
+          deltaPerUnit: 195,
+          totalDelta: 390,
+          verdict: 'profit',
+          legality: 'contraband',
+        },
+        {
+          id: 'food',
+          name: 'Food',
+          quantity: 4,
+          avgCost: 10,
+          estimatedPrice: 22.4,
+          deltaPerUnit: 12.4,
+          totalDelta: 49.6,
+          verdict: 'profit',
+          legality: 'legal',
+        },
+      ],
+      priceSource: 'estimated',
+    }
+  );
+
+  assert.deepEqual(
+    getSystemTradeHints(zediso, { food: 4, narcotics: 2 }, { food: 10, narcotics: 200 }),
+    {
+      bestExports: [
+        { id: 'machinery', name: 'Machinery', estimatedPrice: 54.9, factor: 0.74, legality: 'legal' },
+        { id: 'alloys', name: 'Alloys', estimatedPrice: 36.4, factor: 0.78, legality: 'legal' },
+        {
+          id: 'munitions',
+          name: 'Munitions',
+          estimatedPrice: 66.4,
+          factor: 0.82,
+          legality: 'legal',
+          specialtyNote: 'Corsair Armory Surplus',
+        },
+      ],
+      highDemand: [
+        { id: 'food', name: 'Food', estimatedPrice: 21.4, factor: 1.34, legality: 'legal' },
+        {
+          id: 'encrypted_ai_cores',
+          name: 'Encrypted AI Cores',
+          estimatedPrice: 455.4,
+          factor: 1.28,
+          legality: 'legal',
+          specialtyNote: 'Freeport Black-Market Fence',
+        },
+        {
+          id: 'medical_supplies',
+          name: 'Medical Supplies',
+          estimatedPrice: 60.7,
+          factor: 1.2,
+          legality: 'legal',
+        },
+      ],
+      cargoQuotes: [
+        {
+          id: 'food',
+          name: 'Food',
+          quantity: 4,
+          avgCost: 10,
+          estimatedPrice: 21.4,
+          deltaPerUnit: 11.4,
+          totalDelta: 45.6,
+          verdict: 'profit',
+          legality: 'legal',
+        },
+        {
+          id: 'narcotics',
+          name: 'Narcotics',
+          quantity: 2,
+          avgCost: 200,
+          estimatedPrice: 159.9,
+          deltaPerUnit: -40.1,
+          totalDelta: -80.2,
+          verdict: 'loss',
+          legality: 'legal',
+        },
+      ],
+      priceSource: 'estimated',
+    }
+  );
+
+  const visited = {
+    [ophiuchi.id]: createVisitedMarketRecord(ophiuchi, createStationMarket(ophiuchi, 1), 1000),
+    [teorge.id]: createVisitedMarketRecord(teorge, createStationMarket(teorge, 1), 1000),
+    [zediso.id]: createVisitedMarketRecord(zediso, createStationMarket(zediso, 1), 1000),
+  };
+  const mem = computeTradeMemoryAdvice(ophiuchi, visited);
+  assert.equal(mem.localPriceSource, 'logged');
+  assert.equal(mem.visitedStationCount, 3);
+  assert.deepEqual(mem.bestImportToHere, [
+    {
+      commodityId: 'precious_metals',
+      commodityName: 'Precious Metals',
+      direction: 'import_to_here',
+      partnerSystemId: 'sys-23',
+      partnerSystemName: 'Teorge',
+      localPrice: 190.2,
+      partnerPrice: 60.3,
+      profitPerTon: 129.9,
+      localPriceSource: 'logged',
+      localLegality: 'legal',
+    },
+    {
+      commodityId: 'precious_metals',
+      commodityName: 'Precious Metals',
+      direction: 'import_to_here',
+      partnerSystemId: 'sys-2',
+      partnerSystemName: 'Zediso',
+      localPrice: 190.2,
+      partnerPrice: 102.1,
+      profitPerTon: 88.1,
+      localPriceSource: 'logged',
+      localLegality: 'legal',
+    },
+    {
+      commodityId: 'volatile_isotopes',
+      commodityName: 'Volatile Isotopes',
+      direction: 'import_to_here',
+      partnerSystemId: 'sys-23',
+      partnerSystemName: 'Teorge',
+      localPrice: 69.1,
+      partnerPrice: 49.4,
+      profitPerTon: 19.7,
+      localPriceSource: 'logged',
+      localLegality: 'legal',
+    },
+  ]);
+  assert.deepEqual(mem.bestExportFromHere, [
+    {
+      commodityId: 'cybernetics',
+      commodityName: 'Cybernetics',
+      direction: 'export_from_here',
+      partnerSystemId: 'sys-23',
+      partnerSystemName: 'Teorge',
+      localPrice: 123.4,
+      partnerPrice: 232.8,
+      profitPerTon: 109.4,
+      localPriceSource: 'logged',
+      localLegality: 'legal',
+    },
+    {
+      commodityId: 'computers',
+      commodityName: 'Computers',
+      direction: 'export_from_here',
+      partnerSystemId: 'sys-23',
+      partnerSystemName: 'Teorge',
+      localPrice: 71.4,
+      partnerPrice: 110.1,
+      profitPerTon: 38.7,
+      localPriceSource: 'logged',
+      localLegality: 'legal',
+    },
+    {
+      commodityId: 'machinery',
+      commodityName: 'Machinery',
+      direction: 'export_from_here',
+      partnerSystemId: 'sys-23',
+      partnerSystemName: 'Teorge',
+      localPrice: 40.2,
+      partnerPrice: 73.3,
+      profitPerTon: 33.1,
+      localPriceSource: 'logged',
+      localLegality: 'legal',
+    },
+  ]);
+});
+
+test('Customs Outpost Phase 1: registry, eligibility by security/faction, and deterministic non-overlapping placement across all 64 systems', () => {
+  // 1. Registry defines customs_outpost with security-only service, while main orbital_station is unchanged
+  assert.deepEqual(STRUCTURE_REGISTRY.customs_outpost.services, ['security']);
+  assert.equal(STRUCTURE_REGISTRY.customs_outpost.meshVariant, 'customs_outpost');
+  assert.equal(STRUCTURE_REGISTRY.customs_outpost.dockStyle, 'outpost_bay');
+  assert.equal(getStationStructureSpec('customs_outpost').id, 'customs_outpost');
+
+  const sector = generateGalaxySector(1984);
+  const sectorRepeat = generateGalaxySector(1984);
+  assert.equal(sector.length, 64);
+
+  let highTotal = 0;
+  let highWithOutpost = 0;
+  let medTotal = 0;
+  let medWithOutpost = 0;
+  let lowWithOutpost = 0;
+  let anarchyWithOutpost = 0;
+  let freeportWithOutpost = 0;
+
+  for (let i = 0; i < sector.length; i++) {
+    const sys = sector[i];
+    const sysRepeat = sectorRepeat[i];
+    const has = hasCustomsOutpost(sys);
+    // Determinism across repeated runs
+    assert.equal(has, hasCustomsOutpost(sysRepeat));
+
+    // Services at customs_outpost are always strictly ['security'], even if called with Freeport context
+    assert.deepEqual(getStationServices({ structureId: 'customs_outpost' }, sys), ['security']);
+
+    // Main station services remain completely unchanged
+    const mainServices = getStationServices({ structureId: 'orbital_station' }, sys);
+    assert.equal(mainServices.length, isFreeportStation(sys) ? 8 : 7);
+
+    // Track eligibility rules
+    if (isFreeportStation(sys) || sys.faction === 'The Unaligned') {
+      assert.equal(has, false, `Freeport/Unaligned system ${sys.name} must not have an outpost`);
+      if (has) freeportWithOutpost++;
+    } else if (sys.securityLevel === 'High Security') {
+      highTotal++;
+      assert.equal(has, true, `Lawful High Security system ${sys.name} must always have an outpost`);
+      if (has) highWithOutpost++;
+    } else if (sys.securityLevel === 'Medium Security') {
+      medTotal++;
+      if (has) medWithOutpost++;
+    } else if (sys.securityLevel === 'Low Security') {
+      assert.equal(has, false, `Low Security system ${sys.name} must not have an outpost`);
+      if (has) lowWithOutpost++;
+    } else if (sys.securityLevel === 'Anarchy') {
+      assert.equal(has, false, `Anarchy system ${sys.name} must not have an outpost`);
+      if (has) anarchyWithOutpost++;
+    }
+
+    const structures = getSystemStructures(sys);
+    assert.equal(structures[0].id, 'orbital_station');
+    assert.equal(structures.length, has ? 2 : 1);
+
+    const layout = generateSystemLayout(sys);
+    const placement = getSystemOutpostPlacement(sys, layout);
+    const placementRepeat = getSystemOutpostPlacement(sysRepeat, generateSystemLayout(sysRepeat));
+
+    if (has) {
+      assert.ok(placement, `Expected placement for ${sys.name}`);
+      assert.deepEqual(placement, placementRepeat, `Placement must be deterministic for ${sys.name}`);
+      assert.equal(placement.name, getCustomsOutpostDisplayName(sys));
+      assert.equal(
+        isOutpostPositionSafe(layout, placement.position),
+        true,
+        `Outpost placement overlaps obstacle in ${sys.name}`
+      );
+      const distToStation = Math.hypot(
+        placement.position.x - layout.stationPosition.x,
+        placement.position.y - layout.stationPosition.y,
+        placement.position.z - layout.stationPosition.z
+      );
+      assert.ok(
+        distToStation >= OUTPOST_CONFIG.mainStationMinClearanceM,
+        `Outpost too close to main station in ${sys.name}: ${distToStation}m`
+      );
+      assert.equal(isInsideCustomsZone(placement.position, placement.position), true);
+      assert.equal(isInsideCustomsZone(layout.stationPosition, placement.position), false);
+      assert.equal(resolveDockedStructureForSystem(sys, 'customs_outpost'), 'customs_outpost');
+    } else {
+      assert.equal(placement, null);
+      assert.equal(resolveDockedStructureForSystem(sys, 'customs_outpost'), 'orbital_station');
+    }
+  }
+
+  assert.equal(highWithOutpost, highTotal);
+  assert.ok(highTotal > 0, 'Sector should have lawful High Security systems');
+  assert.ok(medTotal > 0, 'Sector should have lawful Medium Security systems');
+  assert.ok(medWithOutpost > 0 && medWithOutpost < medTotal, 'Medium Security should split deterministically');
+  assert.equal(lowWithOutpost, 0);
+  assert.equal(anarchyWithOutpost, 0);
+  assert.equal(freeportWithOutpost, 0);
+
+  // Injectable RNG test for Medium Security eligibility
+  const medLawful = sector.find(
+    (s) => s.securityLevel === 'Medium Security' && s.faction !== 'The Unaligned' && !isFreeportStation(s)
+  )!;
+  assert.equal(hasCustomsOutpost(medLawful, () => 0.1), true);
+  assert.equal(hasCustomsOutpost(medLawful, () => 0.9), false);
+});
+
+test('Customs Outpost Phase 2: save/load preserves docked structureId at both structures, falls back if outpost absent, and keeps legacy saves intact', () => {
+  const sector = generateGalaxySector(1984);
+  const outpostSys = sector.find((s) => hasCustomsOutpost(s))!;
+  const noOutpostSys = sector.find((s) => !hasCustomsOutpost(s))!;
+  assert.ok(outpostSys, 'Need a system with a Customs Outpost');
+  assert.ok(noOutpostSys, 'Need a system without a Customs Outpost');
+
+  // 1. Save & restore while docked at Customs Outpost
+  const dockedOutpostState: TradingState = {
+    ...createInitialTradingState(outpostSys),
+    credits: 1420,
+    bountyHeat: 28,
+    structureId: 'customs_outpost',
+  };
+  const savedOutpost = serializeSaveState(dockedOutpostState, outpostSys, 1700000100000);
+  assert.equal(savedOutpost.structureId, 'customs_outpost');
+  const restoredOutpost = restoreSaveWithStatus(savedOutpost, sector);
+  assert.equal(restoredOutpost.status, 'ok');
+  if (restoredOutpost.status === 'ok') {
+    assert.equal(restoredOutpost.trading.structureId, 'customs_outpost');
+    assert.equal(restoredOutpost.trading.credits, 1420);
+    assert.equal(restoredOutpost.trading.bountyHeat, 28);
+    assert.deepEqual(
+      getStationServices(restoredOutpost.trading, restoredOutpost.system),
+      ['security']
+    );
+  }
+
+  // 2. Save & restore while docked at main orbital_station
+  const dockedMainState: TradingState = {
+    ...createInitialTradingState(outpostSys),
+    credits: 980,
+    structureId: 'orbital_station',
+  };
+  const savedMain = serializeSaveState(dockedMainState, outpostSys, 1700000200000);
+  assert.equal(savedMain.structureId, 'orbital_station');
+  const restoredMain = restoreSaveWithStatus(savedMain, sector);
+  assert.equal(restoredMain.status, 'ok');
+  if (restoredMain.status === 'ok') {
+    assert.equal(restoredMain.trading.structureId, 'orbital_station');
+    assert.equal(getStationServices(restoredMain.trading, restoredMain.system).length, 7);
+  }
+
+  // 3. Fallback: if a save references customs_outpost in a system that has no outpost, fall back to orbital_station
+  const staleOutpostSave = {
+    ...serializeSaveState(
+      { ...createInitialTradingState(noOutpostSys), structureId: 'customs_outpost' },
+      noOutpostSys,
+      1700000300000
+    ),
+    structureId: 'customs_outpost' as const,
+  };
+  const restoredFallback = restoreSaveWithStatus(staleOutpostSave, sector);
+  assert.equal(restoredFallback.status, 'ok');
+  if (restoredFallback.status === 'ok') {
+    assert.equal(restoredFallback.trading.structureId, 'orbital_station');
+  }
+
+  // 4. Old save without structureId loads cleanly and defaults to orbital_station
+  const legacyNoStructure = { ...savedMain };
+  delete (legacyNoStructure as { structureId?: string }).structureId;
+  const restoredLegacy = restoreSaveWithStatus(legacyNoStructure, sector);
+  assert.equal(restoredLegacy.status, 'ok');
+  if (restoredLegacy.status === 'ok') {
+    assert.equal(restoredLegacy.trading.structureId, 'orbital_station');
+  }
+});
+
+test('Customs Outpost Phase 3: security-only concourse tabs and distinct main/Freeport/outpost warrant clearance rates', () => {
+  const sector = generateGalaxySector(1984);
+  const outpostSys = sector.find((s) => hasCustomsOutpost(s))!;
+  const freeportSys = sector.find((s) => isFreeportStation(s))!;
+
+  // 1. Customs Outpost gets Customs + Status tabs only (no market, contracts, shipyard, refuel)
+  const outpostServices = getStationServices({ structureId: 'customs_outpost' }, outpostSys);
+  assert.deepEqual(outpostServices, ['security']);
+  assert.deepEqual(
+    deriveConcourseTabs({
+      services: outpostServices,
+      activeContractsCount: 2,
+      claimableCount: 1,
+    }),
+    [
+      { id: 'customs', label: 'Customs' },
+      { id: 'status', label: 'Status' },
+    ]
+  );
+
+  // 2. Main station tabs remain completely identical (no separate customs tab when market exists)
+  const mainTabs = deriveConcourseTabs({
+    services: getStationServices({ structureId: 'orbital_station' }, outpostSys),
+    activeContractsCount: 1,
+    claimableCount: 0,
+  });
+  assert.deepEqual(
+    mainTabs.map((t) => t.id),
+    ['market', 'contracts', 'shipyard', 'refuel', 'status']
+  );
+
+  // 3. All three warrant clearance rates: Main Station, Freeport, and Customs Outpost
+  const testHeat = 40;
+  const mainStatus = getBountyHeatStatus(testHeat, false, 'orbital_station');
+  const freeportStatus = getBountyHeatStatus(testHeat, true, 'orbital_station');
+  const outpostStatus = getBountyHeatStatus(testHeat, false, 'customs_outpost');
+
+  // Main station & Freeport rates remain unchanged
+  assert.equal(mainStatus.clearanceCost, getBountyHeatStatus(testHeat, false).clearanceCost);
+  assert.equal(freeportStatus.clearanceCost, getBountyHeatStatus(testHeat, true).clearanceCost);
+  // Outpost rate uses OUTPOST_CONFIG.outpostWarrantClearMultiplier (2.2 / 3.0 of main station)
+  const expectedOutpostCost = Math.max(
+    OUTPOST_CONFIG.outpostWarrantMinCr,
+    Math.round(
+      mainStatus.clearanceCost *
+        (OUTPOST_CONFIG.outpostWarrantClearMultiplier /
+          OUTPOST_CONFIG.mainStationWarrantReferenceMultiplier)
+    )
+  );
+  assert.equal(outpostStatus.clearanceCost, expectedOutpostCost);
+  assert.ok(
+    outpostStatus.clearanceCost < mainStatus.clearanceCost,
+    `Expected outpost (${outpostStatus.clearanceCost}) < main station (${mainStatus.clearanceCost})`
+  );
+
+  // 4. Clearing heat at each of the three locations deducts the exact fee and applies proper hostility relief
+  const baseHot: TradingState = {
+    ...createInitialTradingState(outpostSys),
+    credits: 10000,
+    bountyHeat: testHeat,
+    factionHostility: { [outpostSys.faction]: 50, [freeportSys.faction]: 50 },
+  };
+
+  const mainRes = clearBountyHeatAtStation(
+    { ...baseHot, structureId: 'orbital_station' },
+    outpostSys
+  );
+  const outpostRes = clearBountyHeatAtStation(
+    { ...baseHot, structureId: 'customs_outpost' },
+    outpostSys
+  );
+  const freeportRes = clearBountyHeatAtStation(
+    { ...baseHot, structureId: 'orbital_station' },
+    freeportSys
+  );
+
+  assert.equal(mainRes.ok, true);
+  assert.equal(outpostRes.ok, true);
+  assert.equal(freeportRes.ok, true);
+  assert.equal(mainRes.cost, mainStatus.clearanceCost);
+  assert.equal(outpostRes.cost, outpostStatus.clearanceCost);
+  assert.equal(freeportRes.cost, freeportStatus.clearanceCost);
+  assert.equal(outpostRes.state.bountyHeat, 0);
+  // Outpost grants full lawful hostility relief (-25), matching lawful main stations
+  assert.equal(
+    outpostRes.state.factionHostility?.[outpostSys.faction],
+    mainRes.state.factionHostility?.[outpostSys.faction]
+  );
+
+  // 5. Security clearance view reflects outpost discount and main station reference cost
+  const outpostView = buildSecurityClearanceView(testHeat, 10000, false, 'customs_outpost');
+  assert.equal(outpostView.isOutpost, true);
+  assert.equal(outpostView.clearanceCost, outpostStatus.clearanceCost);
+  assert.equal(outpostView.mainStationCost, mainStatus.clearanceCost);
+  assert.ok(outpostView.buttonLabel.startsWith('Settle Warrant ('));
+});
+
+test('Customs Outpost Phase 4: patrol scan chance rises inside Customs Zone (capped), preserves cooldowns & new-pilot protection, and leaves non-outpost systems unchanged', () => {
+  const sector = generateGalaxySector(1984);
+  const outpostSys = sector.find((s) => hasCustomsOutpost(s))!;
+  const noOutpostSys = sector.find((s) => !hasCustomsOutpost(s))!;
+  const outpostLayout = generateSystemLayout(outpostSys);
+  const placement = getSystemOutpostPlacement(outpostSys, outpostLayout)!;
+  assert.ok(placement);
+
+  // 1. Inside vs outside Customs Zone radius check
+  const insidePos = {
+    x: placement.position.x + 1200,
+    y: placement.position.y,
+    z: placement.position.z,
+  };
+  const outsidePos = {
+    x: placement.position.x + OUTPOST_CONFIG.customsZoneRadiusM + 500,
+    y: placement.position.y,
+    z: placement.position.z,
+  };
+  assert.equal(isInsideCustomsZone(insidePos, placement.position), true);
+  assert.equal(isInsideCustomsZone(outsidePos, placement.position), false);
+  assert.equal(isInsideCustomsZone(insidePos, null), false);
+
+  // 2. Scan probability increases inside Customs Zone by customsZoneScanMultiplier (1.25x)
+  const baseProb = getPatrolScanTriggerProbability('Medium Security', 10, true);
+  const zoneProb = getPatrolScanTriggerProbability('Medium Security', 10, true, {
+    customsZoneMultiplier: OUTPOST_CONFIG.customsZoneScanMultiplier,
+  });
+  assert.equal(
+    zoneProb,
+    Math.round(
+      Math.min(
+        SMUGGLING_BALANCE_CONFIG.scan.maxProbabilityCap,
+        baseProb * OUTPOST_CONFIG.customsZoneScanMultiplier
+      ) * 1000
+    ) / 1000
+  );
+  assert.ok(zoneProb > baseProb);
+
+  // 3. Still clamped by maxProbabilityCap even at max heat + hostility + Customs Zone
+  const cappedProb = getPatrolScanTriggerProbability('High Security', 100, true, {
+    hostility: 100,
+    customsZoneMultiplier: OUTPOST_CONFIG.customsZoneScanMultiplier,
+  });
+  assert.equal(cappedProb, SMUGGLING_BALANCE_CONFIG.scan.maxProbabilityCap);
+
+  // 4. Injected RNG triggers scan inside Customs Zone when roll falls between baseProb and zoneProb
+  const midRoll = (baseProb + zoneProb) / 2;
+  const outsideEval = evaluatePatrolScanTrigger({
+    securityLevel: 'Medium Security',
+    bountyHeat: 10,
+    hasContraband: true,
+    distanceMeters: 600,
+    scanCooldownRemainingSec: 0,
+    customsZoneMultiplier: 1,
+    activeHailPresent: false,
+    isDocked: false,
+    autoDockActive: false,
+    isHyperspacing: false,
+    rng: () => midRoll,
+  });
+  const insideEval = evaluatePatrolScanTrigger({
+    securityLevel: 'Medium Security',
+    bountyHeat: 10,
+    hasContraband: true,
+    distanceMeters: 600,
+    scanCooldownRemainingSec: 0,
+    customsZoneMultiplier: OUTPOST_CONFIG.customsZoneScanMultiplier,
+    activeHailPresent: false,
+    isDocked: false,
+    autoDockActive: false,
+    isHyperspacing: false,
+    rng: () => midRoll,
+  });
+  assert.equal(outsideEval.shouldTrigger, false);
+  assert.equal(insideEval.shouldTrigger, true);
+
+  // 5. Cooldowns and new-pilot protection still strictly block scans inside Customs Zone
+  const blockedByCooldown = evaluatePatrolScanTrigger({
+    securityLevel: 'High Security',
+    bountyHeat: 40,
+    hasContraband: true,
+    distanceMeters: 400,
+    scanCooldownRemainingSec: 12,
+    customsZoneMultiplier: OUTPOST_CONFIG.customsZoneScanMultiplier,
+    activeHailPresent: false,
+    isDocked: false,
+    autoDockActive: false,
+    isHyperspacing: false,
+    rng: () => 0.01,
+  });
+  assert.equal(blockedByCooldown.shouldTrigger, false);
+
+  const blockedByNewPilot = evaluatePatrolScanTrigger({
+    securityLevel: 'High Security',
+    bountyHeat: 0,
+    hasContraband: true,
+    distanceMeters: 400,
+    scanCooldownRemainingSec: 0,
+    newPilotProtected: true,
+    customsZoneMultiplier: OUTPOST_CONFIG.customsZoneScanMultiplier,
+    activeHailPresent: false,
+    isDocked: false,
+    autoDockActive: false,
+    isHyperspacing: false,
+    rng: () => 0.01,
+  });
+  assert.equal(blockedByNewPilot.shouldTrigger, false);
+
+  // 6. Systems without an outpost have null placement and multiplier 1 (unchanged)
+  assert.equal(getSystemOutpostPlacement(noOutpostSys, generateSystemLayout(noOutpostSys)), null);
+});
+
+test('Customs Outpost Phase 5: NEXUS Sector DB exposes hasCustomsOutpost and Overview reflects docked Customs Outpost', () => {
+  const sector = generateGalaxySector(1984);
+  const outpostSys = sector.find((s) => hasCustomsOutpost(s))!;
+  const noOutpostSys = sector.find((s) => !hasCustomsOutpost(s))!;
+
+  const trading: TradingState = {
+    ...createInitialTradingState(outpostSys),
+    structureId: 'customs_outpost',
+  };
+
+  const db = selectNexusDatabase({
+    systems: sector,
+    currentSystem: outpostSys,
+    trading,
+  });
+  const outpostEntry = db.systems.find((s) => s.id === outpostSys.id)!;
+  const noOutpostEntry = db.systems.find((s) => s.id === noOutpostSys.id)!;
+  assert.equal(outpostEntry.hasCustomsOutpost, true);
+  assert.equal(noOutpostEntry.hasCustomsOutpost, false);
+  assert.equal(
+    db.systems.filter((s) => s.hasCustomsOutpost).length,
+    sector.filter((s) => hasCustomsOutpost(s)).length
+  );
+
+  // Check docked overview label at Customs Outpost vs main station
+  const baseHud: HudSnapshot = {
+    phase: 'paused',
+    isDocked: true,
+    speedMps: 0,
+    maxSpeedMps: 260,
+    throttle: 0,
+    cruiseActive: false,
+    canEngageCruise: false,
+    massLockBodyName: null,
+    hull: 100,
+    maxHull: 100,
+    shield: 100,
+    maxShield: 100,
+    weaponHeat: 0,
+    credits: trading.credits,
+    cargoUsed: 0,
+    cargoCapacity: trading.cargoCapacity,
+    fuel: trading.fuel,
+    maxFuel: trading.maxFuel,
+    currentSystemId: outpostSys.id,
+    currentSystemName: outpostSys.name,
+    currentSystemEconomy: outpostSys.economy,
+    currentSystemSecurity: outpostSys.securityLevel,
+    currentSystemFaction: outpostSys.faction,
+    currentStationArchetype: outpostSys.stationArchetype,
+    currentStationName: outpostSys.stationName,
+    dockedStructureId: 'customs_outpost',
+    currentStellarClass: outpostSys.stellarClass,
+    currentAnomalyType: outpostSys.anomalyType,
+    currentAnomalyName: outpostSys.anomalyName ?? null,
+    gravityPullPct: 0,
+    selectedJumpSystemName: null,
+    selectedJumpDistanceLY: null,
+    canJumpSelected: false,
+    autoDockActive: false,
+    canAutoDock: false,
+    hyperspaceCountdown: null,
+    hyperspaceFlash: 0,
+    isScoopingFuel: false,
+    sunDistanceMeters: 30000,
+    shipId: trading.shipId ?? 'cobra_mk3',
+    shipName: 'Cobra Courier',
+    captainName: 'Cmdr. Test',
+    customShipName: 'Vanguard',
+    upgrades: trading.upgrades,
+    asteroidsCleared: 0,
+    pirateKills: 0,
+    combatRank: 'Harmless',
+    activePirateCount: 0,
+    activePatrolCount: 0,
+    activeCommercialCount: 0,
+    hostileMarkers: [],
+    distanceFlownKm: 0,
+    invertPitch: false,
+    mouseSteerEnabled: true,
+    mouseSteerActive: false,
+    gimbalLocked: false,
+    cameraMode: 'cockpit',
+    visualQuality: 'high',
+    muted: false,
+    volume: 0.75,
+    voiceEnabled: true,
+    target: null,
+    waypoints: [],
+    lockedWaypointId: 'station-bay',
+    docking: {
+      distanceMeters: 0,
+      speedMps: 0,
+      lateralOffset: 0,
+      facingAngleDeg: 0,
+      corridorAngleDeg: 0,
+      isSpeedSafe: true,
+      isCorridorAligned: true,
+      isOrientationAligned: true,
+      isReadyToDock: false,
+      isInsideBay: true,
+      statusLabel: 'DOCKED',
+    },
+    alertMessage: null,
+    activeContracts: [],
+    bountyHeat: 0,
+    patrolScanHail: null,
+  };
+
+  const outpostOverview = selectNexusOverview({
+    hud: baseHud,
+    trading,
+    currentSystem: outpostSys,
+    systems: sector,
+    selectedMapSystem: null,
+    routeDestSystem: null,
+    activeRoutePlan: null,
+  });
+  assert.equal(outpostOverview.vesselInfo.locationLabel, `Docked · ${outpostSys.name} Customs Outpost`);
+  assert.equal(outpostOverview.systemInfo.dockedStationName, getCustomsOutpostDisplayName(outpostSys));
+  assert.equal(outpostOverview.systemInfo.dockedStationArchetype, 'Customs Outpost');
+
+  const mainOverview = selectNexusOverview({
+    hud: { ...baseHud, dockedStructureId: 'orbital_station' },
+    trading: { ...trading, structureId: 'orbital_station' },
+    currentSystem: outpostSys,
+    systems: sector,
+    selectedMapSystem: null,
+    routeDestSystem: null,
+    activeRoutePlan: null,
+  });
+  assert.equal(mainOverview.vesselInfo.locationLabel.startsWith('Docked · '), true);
+  assert.equal(mainOverview.vesselInfo.locationLabel.includes('Customs Outpost'), false);
+  assert.equal(mainOverview.systemInfo.dockedStationName, outpostSys.stationName);
+});

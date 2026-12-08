@@ -445,7 +445,11 @@ function dist3(a: Vec3Like, b: Vec3Like): number {
   return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 }
 
-export function isArrivalPositionSafe(layout: SystemLayoutPlan, pos: Vec3Like): boolean {
+export function isArrivalPositionSafe(
+  layout: SystemLayoutPlan,
+  pos: Vec3Like,
+  outpostPosition?: Vec3Like | null
+): boolean {
   const starClearance =
     layout.stellarClass === 'black_hole'
       ? Math.max(layout.sunGravityRadius + 1700, 8500)
@@ -456,6 +460,11 @@ export function isArrivalPositionSafe(layout: SystemLayoutPlan, pos: Vec3Like): 
 
   // Clear of Coriolis station mass-lock & docking corridor
   if (dist3(pos, layout.stationPosition) < 4200) {
+    return false;
+  }
+
+  // Clear of Customs Outpost mass-lock & docking corridor when present
+  if (outpostPosition && dist3(pos, outpostPosition) < 4200) {
     return false;
   }
 
@@ -504,7 +513,8 @@ export function generateRandomLookTarget(
 
 export function generateRandomHyperspaceArrival(
   layout: SystemLayoutPlan,
-  rand: () => number = Math.random
+  rand: () => number = Math.random,
+  outpostPosition?: Vec3Like | null
 ): { position: Vec3Like; lookTarget: Vec3Like } {
   const maxAttempts = 48;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -517,7 +527,7 @@ export function generateRandomHyperspaceArrival(
       y,
       z: Math.sin(angle) * radius,
     };
-    if (isArrivalPositionSafe(layout, candidate)) {
+    if (isArrivalPositionSafe(layout, candidate, outpostPosition)) {
       return {
         position: candidate,
         lookTarget: generateRandomLookTarget(candidate, rand),

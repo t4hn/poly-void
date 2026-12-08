@@ -92,11 +92,11 @@ export type ServiceId =
   | 'security'
   | 'blackMarket';
 
-export type StationStructureId = 'orbital_station';
+export type StationStructureId = 'orbital_station' | 'customs_outpost';
 
-export type StationDockStyle = 'coriolis_bay';
+export type StationDockStyle = 'coriolis_bay' | 'outpost_bay';
 
-export type StationMeshVariant = 'archetype';
+export type StationMeshVariant = 'archetype' | 'customs_outpost';
 
 export interface StationStructureSpec {
   id: StationStructureId;
@@ -245,6 +245,7 @@ export interface TargetInfo {
   faction?: FactionName;
   classification?: string;
   flightPhase?: 'Transit' | 'Arrival' | 'Departure';
+  structureId?: StationStructureId;
   leadScreenX?: number;
   leadScreenY?: number;
   leadOnScreen?: boolean;
@@ -295,6 +296,8 @@ export interface HudSnapshot {
   currentSystemFaction: FactionName;
   currentStationArchetype: StationArchetype;
   currentStationName: string;
+  dockedStructureId?: StationStructureId;
+  dockingTargetName?: string;
   currentStellarClass: StellarClass;
   currentAnomalyType: SpaceAnomalyType | null;
   currentAnomalyName: string | null;

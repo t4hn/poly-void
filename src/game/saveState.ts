@@ -11,6 +11,7 @@ import { DEFAULT_SHIP_ID, computeShipCapacities, isShipClassId } from './ships';
 import { sanitizeCaptainName, sanitizeShipCustomName } from './identity';
 import { isHudThemeId } from './themes';
 import { resolveStationStructureId } from './stationServices';
+import { resolveDockedStructureForSystem } from './systemStructures';
 import { isVisualQuality } from './spaceDepth';
 import type {
   CameraMode,
@@ -497,12 +498,12 @@ export function restoreSaveWithStatus(
       techLevel: system.techLevel,
       faction: system.faction,
       stationArchetype: system.stationArchetype,
-      structureId: resolveStationStructureId({
-        structureId:
-          typeof data.structureId === 'string'
-            ? (data.structureId as StationStructureId)
-            : system.structureId,
-      }),
+      structureId: resolveDockedStructureForSystem(
+        system,
+        typeof data.structureId === 'string'
+          ? resolveStationStructureId({ structureId: data.structureId })
+          : system.structureId
+      ),
       securityLevel: system.securityLevel,
       bountyHeat: clampBountyHeat(typeof data.bountyHeat === 'number' ? data.bountyHeat : 0),
       market: createStationMarket(system, 1),

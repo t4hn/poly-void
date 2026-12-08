@@ -43,25 +43,24 @@ export function useConcourseState({
   const [categoryFilter, setCategoryFilter] = useState<ConcourseCategoryFilter>('All');
   const [confirmReset, setConfirmReset] = useState(false);
 
+  const structureId = trading.structureId ?? currentSystem.structureId ?? 'orbital_station';
+
   const services: ServiceId[] = useMemo(
     () =>
       getStationServices(
         {
-          structureId: currentSystem.structureId ?? trading.structureId,
+          structureId,
           stationArchetype: currentSystem.stationArchetype,
           faction: currentSystem.faction,
         },
         currentSystem
       ),
-    [
-      currentSystem,
-      trading.structureId,
-    ]
+    [currentSystem, structureId]
   );
 
   const isFreeport = useMemo(
-    () => resolveConcourseFreeportFlag(currentSystem),
-    [currentSystem]
+    () => (structureId === 'customs_outpost' ? false : resolveConcourseFreeportFlag(currentSystem)),
+    [currentSystem, structureId]
   );
 
   const currentShip = getShipClassSpec(trading.shipId);
@@ -77,8 +76,9 @@ export function useConcourseState({
   const systemSecurity = deriveSystemSecurityLevel(trading.economy, trading.techLevel);
 
   const securityView = useMemo(
-    () => buildSecurityClearanceView(trading.bountyHeat ?? 0, trading.credits, isFreeport),
-    [trading.bountyHeat, trading.credits, isFreeport]
+    () =>
+      buildSecurityClearanceView(trading.bountyHeat ?? 0, trading.credits, isFreeport, structureId),
+    [trading.bountyHeat, trading.credits, isFreeport, structureId]
   );
 
   const marketView = useMemo(
@@ -223,6 +223,7 @@ export function useConcourseState({
     setCategoryFilter,
     confirmReset,
     setConfirmReset,
+    structureId,
     services,
     tabs,
     isFreeport,

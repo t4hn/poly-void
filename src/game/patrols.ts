@@ -292,7 +292,7 @@ export function getPatrolScanTriggerProbability(
   securityLevel: SecurityLevel,
   bountyHeat = 0,
   hasContraband = false,
-  modifiers?: { standingTier?: number; hostility?: number }
+  modifiers?: { standingTier?: number; hostility?: number; customsZoneMultiplier?: number }
 ): number {
   const cfg = SMUGGLING_BALANCE_CONFIG.scan;
   if (securityLevel === 'Anarchy') return 0;
@@ -303,7 +303,13 @@ export function getPatrolScanTriggerProbability(
     (hasContraband ? cfg.contrabandBoost : 0) +
     Math.min(cfg.heatBoostMax, Math.max(0, bountyHeat) * cfg.heatBoostPerPoint);
   const { scanMultiplier } = getFactionCustomsModifiers(modifiers);
-  const scaled = (base + riskBoost) * scanMultiplier;
+  const zoneMult =
+    typeof modifiers?.customsZoneMultiplier === 'number' &&
+    Number.isFinite(modifiers.customsZoneMultiplier) &&
+    modifiers.customsZoneMultiplier > 0
+      ? modifiers.customsZoneMultiplier
+      : 1;
+  const scaled = (base + riskBoost) * scanMultiplier * zoneMult;
   return Math.round(Math.max(0, Math.min(cfg.maxProbabilityCap, scaled)) * 1000) / 1000;
 }
 
@@ -318,6 +324,7 @@ export function evaluatePatrolScanTrigger(params: {
   newPilotProtected?: boolean;
   factionStandingTier?: number;
   factionHostility?: number;
+  customsZoneMultiplier?: number;
   activeHailPresent: boolean;
   isDocked: boolean;
   autoDockActive: boolean;
@@ -336,6 +343,7 @@ export function evaluatePatrolScanTrigger(params: {
     newPilotProtected = false,
     factionStandingTier = 0,
     factionHostility = 0,
+    customsZoneMultiplier = 1,
     activeHailPresent,
     isDocked,
     autoDockActive,
@@ -361,6 +369,7 @@ export function evaluatePatrolScanTrigger(params: {
   const probability = getPatrolScanTriggerProbability(securityLevel, bountyHeat, hasContraband, {
     standingTier: factionStandingTier,
     hostility: factionHostility,
+    customsZoneMultiplier,
   });
   if (probability <= 0) {
     return { shouldTrigger: false, probability: 0, roll: 1 };

@@ -1,4 +1,4 @@
-import { isFreeportStation } from './trading';
+import { isFreeportStation } from './trading/legality';
 import type {
   FactionName,
   ServiceId,
@@ -21,7 +21,7 @@ export const ALL_SERVICE_IDS: readonly ServiceId[] = [
   'security',
 ] as const;
 
-export const STATION_STRUCTURES: Readonly<Record<StationStructureId, StationStructureSpec>> = {
+export const STATION_STRUCTURES: Readonly<Record<'orbital_station', StationStructureSpec>> = {
   orbital_station: {
     id: 'orbital_station',
     label: 'Orbital Main Station',
@@ -40,6 +40,21 @@ export const STATION_STRUCTURES: Readonly<Record<StationStructureId, StationStru
   },
 };
 
+export const SECONDARY_STATION_STRUCTURES: Readonly<Record<'customs_outpost', StationStructureSpec>> = {
+  customs_outpost: {
+    id: 'customs_outpost',
+    label: 'Customs Outpost',
+    services: ['security'],
+    dockStyle: 'outpost_bay',
+    meshVariant: 'customs_outpost',
+  },
+};
+
+export const STRUCTURE_REGISTRY: Readonly<Record<StationStructureId, StationStructureSpec>> = {
+  ...STATION_STRUCTURES,
+  ...SECONDARY_STATION_STRUCTURES,
+};
+
 export interface StationServiceSubject {
   structureId?: StationStructureId | string;
   stationArchetype?: StationArchetype;
@@ -52,7 +67,7 @@ export function resolveStationStructureId(
   station?: Pick<StationServiceSubject, 'structureId'> | null
 ): StationStructureId {
   const candidate = station?.structureId;
-  if (candidate && candidate in STATION_STRUCTURES) {
+  if (candidate && candidate in STRUCTURE_REGISTRY) {
     return candidate as StationStructureId;
   }
   return DEFAULT_STATION_STRUCTURE_ID;
@@ -61,10 +76,10 @@ export function resolveStationStructureId(
 export function getStationStructureSpec(
   structureId?: StationStructureId | string | null
 ): StationStructureSpec {
-  if (structureId && structureId in STATION_STRUCTURES) {
-    return STATION_STRUCTURES[structureId as StationStructureId];
+  if (structureId && structureId in STRUCTURE_REGISTRY) {
+    return STRUCTURE_REGISTRY[structureId as StationStructureId];
   }
-  return STATION_STRUCTURES[DEFAULT_STATION_STRUCTURE_ID];
+  return STRUCTURE_REGISTRY[DEFAULT_STATION_STRUCTURE_ID];
 }
 
 /**

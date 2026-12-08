@@ -1442,6 +1442,13 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                               label="Orbital Port"
                               value={inspectedSystem.stationArchetypeLabel}
                             />
+                            {inspectedSystem.hasCustomsOutpost && (
+                              <TelemetryRow
+                                label="Outpost"
+                                value="Customs Outpost · Pay warrants & clear heat"
+                                valueClass="text-sky-300"
+                              />
+                            )}
                             <TelemetryRow
                               label="Stellar Class"
                               value={inspectedSystem.stellarClassLabel ?? 'UNCHARTED — VISIT SYSTEM'}

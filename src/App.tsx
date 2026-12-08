@@ -48,6 +48,7 @@ import {
 import { detectSoftwareGl } from './game/LowPolyHelpers';
 import { detectDefaultVisualQuality } from './game/spaceDepth';
 import { DEFAULT_SHIP_ID, getShipClassSpec } from './game/ships';
+import { hasCustomsOutpost } from './game/systemStructures';
 import {
   applyBountyHeatDecay,
   applyEmergencyDistressJump,
@@ -437,15 +438,26 @@ export default function App() {
           setSaveFeedback(null);
         }
       },
-      onDockRequested: () => {
-        marketSeedRef.current += 1;
+      onDockRequested: (structureId) => {
         setStarMapOpen(false);
         setTradeFeedback(null);
         setTrading((prev) => {
           const activeSector = galaxySectorRef.current;
           const sys = activeSector.find((s) => s.id === prev.systemId) ?? defaultSystemRef.current;
+          // Customs Outpost has no commodity market or bulletin board; preserve main-station market state
+          if (structureId === 'customs_outpost') {
+            const nextState: TradingState = {
+              ...prev,
+              structureId: 'customs_outpost',
+            };
+            syncEngineTrading(nextState);
+            persistSave(nextState);
+            return nextState;
+          }
+          marketSeedRef.current += 1;
           const updatedMarket: TradingState = {
             ...prev,
+            structureId: 'orbital_station',
             market: createStationMarket(sys, marketSeedRef.current),
           };
           const refreshedBoard = refreshBulletinBoardForDocking(
@@ -588,6 +600,7 @@ export default function App() {
           const res = applyEscapePodEjection(prev);
           const nextState: TradingState = {
             ...res.state,
+            structureId: 'orbital_station',
             market: createStationMarket(sys, ++marketSeedRef.current),
           };
           syncEngineTrading(nextState);
@@ -624,6 +637,7 @@ export default function App() {
             techLevel: destination.techLevel,
             faction: destination.faction,
             stationArchetype: destination.stationArchetype,
+            structureId: 'orbital_station',
             securityLevel: destination.securityLevel,
             discoveredSystemIds: markSystemDiscovered(prev.discoveredSystemIds, destination.id)
               .nextIds,
@@ -788,7 +802,14 @@ export default function App() {
         ) {
           e.preventDefault();
           if (hasSavedLog) {
-            engineRef.current?.launch();
+            const cur = tradingRef.current;
+            const sys =
+              galaxySectorRef.current.find((s) => s.id === cur.systemId) ?? defaultSystemRef.current;
+            if (cur.structureId === 'customs_outpost' && hasCustomsOutpost(sys)) {
+              engineRef.current?.restoreDockedAtStructure('customs_outpost');
+            } else {
+              engineRef.current?.launch();
+            }
           } else {
             setDraftSeed(sectorSeedRef.current);
             setTitleView('create');
@@ -866,6 +887,13 @@ export default function App() {
   ]);
 
   const handleLaunch = () => {
+    const cur = tradingRef.current;
+    const sys =
+      galaxySectorRef.current.find((s) => s.id === cur.systemId) ?? defaultSystemRef.current;
+    if (hasSavedLog && cur.structureId === 'customs_outpost' && hasCustomsOutpost(sys)) {
+      engineRef.current?.restoreDockedAtStructure('customs_outpost');
+      return;
+    }
     engineRef.current?.launch();
   };
 
@@ -1244,6 +1272,7 @@ export default function App() {
     const res = applyEmergencyDistressJump(trading, rescueSystem);
     const nextState: TradingState = {
       ...res.state,
+      structureId: 'orbital_station',
       discoveredSystemIds: markSystemDiscovered(res.state.discoveredSystemIds, rescueSystem.id)
         .nextIds,
     };
@@ -1261,7 +1290,15 @@ export default function App() {
     setTradeFeedback(null);
     setSaleToast(null);
     setNexusOpen(false);
-    persistSave(trading);
+    const nextState: TradingState =
+      trading.structureId === 'customs_outpost'
+        ? { ...trading, structureId: 'orbital_station' }
+        : trading;
+    if (nextState !== trading) {
+      setTrading(nextState);
+      syncEngineTrading(nextState);
+    }
+    persistSave(nextState);
     engineRef.current?.undock();
   };
 

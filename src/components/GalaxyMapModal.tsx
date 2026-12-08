@@ -13,6 +13,7 @@ import {
   getFactionStanding,
   getStationArchetypeLabel,
 } from '../game/factions';
+import { hasCustomsOutpost } from '../game/systemStructures';
 import {
   DEFAULT_MAP_VIEWPORT,
   type LabelCandidate,
@@ -1925,6 +1926,17 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                       {getStationArchetypeLabel(inspected.stationArchetype)}
                     </span>
                   </div>
+                  {hasCustomsOutpost(inspected) && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">Outpost</span>
+                      <span
+                        data-testid="map-system-outpost"
+                        className="text-sky-300 font-semibold text-right"
+                      >
+                        Customs Outpost · Pay warrants &amp; clear heat
+                      </span>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-400">Standing</span>
                     <span

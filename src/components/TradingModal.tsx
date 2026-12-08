@@ -102,6 +102,7 @@ export const TradingModal: React.FC<TradingModalProps> = ({
       >
         <ConcourseHeader
           saleToast={saleToast}
+          structureId={concourse.structureId}
           systemName={trading.systemName}
           stationArchetypeLabel={concourse.stationArchetypeLabel}
           captainName={concourse.captainName}
@@ -161,6 +162,14 @@ export const TradingModal: React.FC<TradingModalProps> = ({
               onBuy={onBuy}
               onBuyMax={onBuyMax}
               onSell={onSell}
+            />
+          )}
+          {concourse.activeTab === 'customs' && hasStationService(concourse.services, 'security') && (
+            <SecurityPanel
+              standalone
+              factionName={currentSystem.faction}
+              view={concourse.securityView}
+              onClearBountyHeat={onClearBountyHeat}
             />
           )}
           {concourse.activeTab === 'contracts' && hasStationService(concourse.services, 'contracts') && (

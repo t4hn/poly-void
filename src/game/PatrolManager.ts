@@ -15,6 +15,7 @@ import {
   getPatrolWingOffset,
 } from './patrols';
 import { computeLeadInterceptPoint } from './combat';
+import { OUTPOST_CONFIG } from './systemStructures';
 import type { FactionName } from './types';
 
 export interface PatrolShip {
@@ -240,7 +241,8 @@ export class PatrolManager {
     playerForward: THREE.Vector3,
     faction: FactionName,
     formationSize: number,
-    rollSeed = Math.random()
+    rollSeed = Math.random(),
+    anchorPos?: THREE.Vector3 | null
   ): PatrolShip[] {
     const count = Math.max(1, Math.min(3, Math.floor(formationSize)));
     const wingSerial = ++this.wingCounter;
@@ -255,25 +257,53 @@ export class PatrolManager {
     right.normalize();
     const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
 
-    // Place formation 1.75 - 2.85 km ahead/flanking player so it crosses visible space cleanly
     const flankSide = wingSerial % 2 === 0 ? 1 : -1;
-    const flankAngle = flankSide * (0.28 + rollSeed * 0.45);
-    const spawnDist =
-      PATROL_SPAWN_MIN_DIST_M + rollSeed * (PATROL_SPAWN_MAX_DIST_M - PATROL_SPAWN_MIN_DIST_M);
+    let leaderSpawnPos: THREE.Vector3;
+    let cruiseHeading: THREE.Vector3;
 
-    const leaderSpawnPos = playerPos
-      .clone()
-      .addScaledVector(fwd, spawnDist * Math.cos(flankAngle))
-      .addScaledVector(right, spawnDist * Math.sin(flankAngle))
-      .addScaledVector(up, (rollSeed - 0.5) * 260);
+    if (anchorPos) {
+      // Anchor patrol wing around the system's Customs Outpost perimeter, sweeping toward the flight lane
+      const orbitAngle = rollSeed * Math.PI * 2 + wingSerial * 1.1;
+      const orbitDist =
+        OUTPOST_CONFIG.patrolOutpostSpawnMinDistM +
+        rollSeed *
+          (OUTPOST_CONFIG.patrolOutpostSpawnMaxDistM - OUTPOST_CONFIG.patrolOutpostSpawnMinDistM);
+      leaderSpawnPos = anchorPos
+        .clone()
+        .add(
+          new THREE.Vector3(
+            Math.cos(orbitAngle) * orbitDist,
+            (rollSeed - 0.5) * 240,
+            Math.sin(orbitAngle) * orbitDist
+          )
+        );
+      const toLane = playerPos.clone().sub(leaderSpawnPos);
+      if (toLane.lengthSq() < 1) {
+        toLane.set(-Math.sin(orbitAngle), 0, Math.cos(orbitAngle));
+      }
+      toLane.normalize();
+      const tangent = new THREE.Vector3(-toLane.z, 0, toLane.x).multiplyScalar(flankSide * 0.45);
+      cruiseHeading = toLane.add(tangent).normalize();
+    } else {
+      // Place formation 1.75 - 2.85 km ahead/flanking player so it crosses visible space cleanly
+      const flankAngle = flankSide * (0.28 + rollSeed * 0.45);
+      const spawnDist =
+        PATROL_SPAWN_MIN_DIST_M + rollSeed * (PATROL_SPAWN_MAX_DIST_M - PATROL_SPAWN_MIN_DIST_M);
 
-    // Choose a gentle tangential patrol heading across the player's forward sector
-    const cruiseHeading = right
-      .clone()
-      .multiplyScalar(-flankSide * 0.82)
-      .addScaledVector(fwd, (rollSeed - 0.35) * 0.65)
-      .addScaledVector(up, (rollSeed - 0.5) * 0.14)
-      .normalize();
+      leaderSpawnPos = playerPos
+        .clone()
+        .addScaledVector(fwd, spawnDist * Math.cos(flankAngle))
+        .addScaledVector(right, spawnDist * Math.sin(flankAngle))
+        .addScaledVector(up, (rollSeed - 0.5) * 260);
+
+      // Choose a gentle tangential patrol heading across the player's forward sector
+      cruiseHeading = right
+        .clone()
+        .multiplyScalar(-flankSide * 0.82)
+        .addScaledVector(fwd, (rollSeed - 0.35) * 0.65)
+        .addScaledVector(up, (rollSeed - 0.5) * 0.14)
+        .normalize();
+    }
 
     const cruiseSpeed = PATROL_CRUISE_SPEED_MPS + (rollSeed - 0.5) * 20;
     const maxLifespan =

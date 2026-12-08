@@ -50,10 +50,11 @@ import type {
   ShipUpgrades,
   StarSystem,
   StationArchetype,
+  StationStructureId,
   TradingState,
 } from './types';
 
-export type StationTab = 'market' | 'contracts' | 'shipyard' | 'refuel' | 'status';
+export type StationTab = 'market' | 'customs' | 'contracts' | 'shipyard' | 'refuel' | 'status';
 
 export type ConcourseCategoryFilter = 'All' | CommodityCategory;
 
@@ -72,8 +73,12 @@ export function deriveConcourseTabs(params: {
   const { services, activeContractsCount, claimableCount } = params;
   const tabs: ConcourseTabDef[] = [];
 
-  if (hasStationService(services, 'market') || hasStationService(services, 'blackMarket')) {
+  const hasMarket =
+    hasStationService(services, 'market') || hasStationService(services, 'blackMarket');
+  if (hasMarket) {
     tabs.push({ id: 'market', label: 'Commodity Market' });
+  } else if (hasStationService(services, 'security')) {
+    tabs.push({ id: 'customs', label: 'Customs' });
   }
 
   if (hasStationService(services, 'contracts')) {
@@ -304,22 +309,30 @@ export interface SecurityClearanceViewModel {
   clearanceCost: number;
   canAfford: boolean;
   buttonLabel: string;
+  isOutpost: boolean;
+  mainStationCost: number;
 }
 
 export function buildSecurityClearanceView(
   bountyHeat: number,
   credits: number,
-  isFreeport: boolean
+  isFreeport: boolean,
+  structureId?: StationStructureId
 ): SecurityClearanceViewModel {
-  const status = getBountyHeatStatus(bountyHeat, isFreeport);
+  const isOutpost = structureId === 'customs_outpost';
+  const effectiveFreeport = !isOutpost && isFreeport;
+  const status = getBountyHeatStatus(bountyHeat, effectiveFreeport, structureId);
+  const mainStationStatus = getBountyHeatStatus(bountyHeat, false, 'orbital_station');
   return {
     heat: status.heat,
     label: status.label,
     clearanceCost: status.clearanceCost,
     canAfford: credits + 0.001 >= status.clearanceCost,
-    buttonLabel: isFreeport
+    buttonLabel: effectiveFreeport
       ? `Scrub ID (${status.clearanceCost} Cr)`
       : `Settle Warrant (${status.clearanceCost} Cr)`,
+    isOutpost,
+    mainStationCost: mainStationStatus.clearanceCost,
   };
 }
 

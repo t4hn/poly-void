@@ -10,6 +10,7 @@ import { CRUISE_SPEED_MULTIPLIER } from './flightMath';
 import { distanceLY, type MultiHopRoutePlan } from './galaxy';
 import { sanitizeCaptainName, sanitizeShipCustomName } from './identity';
 import { getVisibleSystemPhenomena } from './phenomena';
+import { getCustomsOutpostDisplayName, hasCustomsOutpost } from './systemStructures';
 import { formatStarTypeLabel } from './starCatalog';
 import {
   SHIP_CLASSES,
@@ -384,6 +385,7 @@ export interface NexusDatabaseSystemEntry {
   techLevel: number;
   stationName: string;
   stationArchetypeLabel: string;
+  hasCustomsOutpost: boolean;
   isCurrentSystem: boolean;
   discovered: boolean;
   marketLogged: boolean;
@@ -466,6 +468,10 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
     trading.customShipName ?? hud.customShipName
   );
 
+  const dockedAtOutpost =
+    hud.isDocked &&
+    (trading.structureId === 'customs_outpost' || hud.dockedStructureId === 'customs_outpost');
+
   return {
     vesselInfo: {
       shipName: hud.shipName,
@@ -474,7 +480,9 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
       shipClassName: spec.name,
       shipRole: spec.role,
       locationLabel: hud.isDocked
-        ? `Docked · ${currentSystem.name} Orbital`
+        ? dockedAtOutpost
+          ? `Docked · ${currentSystem.name} Customs Outpost`
+          : `Docked · ${currentSystem.name} Orbital`
         : `In Flight · ${currentSystem.name} Sector`,
       isDocked: hud.isDocked,
       controllingFaction: currentSystem.faction,
@@ -522,8 +530,16 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
       economy: currentSystem.economy,
       techLevel: currentSystem.techLevel,
       stellarClass: currentSystem.stellarClass,
-      dockedStationName: hud.isDocked ? currentSystem.stationName : null,
-      dockedStationArchetype: hud.isDocked ? stationArchetypeLabel : null,
+      dockedStationName: hud.isDocked
+        ? dockedAtOutpost
+          ? getCustomsOutpostDisplayName(currentSystem)
+          : currentSystem.stationName
+        : null,
+      dockedStationArchetype: hud.isDocked
+        ? dockedAtOutpost
+          ? 'Customs Outpost'
+          : stationArchetypeLabel
+        : null,
     },
     systemStatus: {
       nexusOnline: true,
@@ -909,6 +925,7 @@ export function selectNexusDatabase(params: {
       techLevel: sys.techLevel,
       stationName: sys.stationName,
       stationArchetypeLabel: getStationArchetypeLabel(sys.stationArchetype),
+      hasCustomsOutpost: hasCustomsOutpost(sys),
       isCurrentSystem: sys.id === currentSystem.id,
       discovered,
       marketLogged,

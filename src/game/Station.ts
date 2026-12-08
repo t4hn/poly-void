@@ -6,7 +6,9 @@ import {
   createFlatMaterial,
 } from './LowPolyHelpers';
 import { computeLandmarkCueOpacityAndScale } from './spaceDepth';
-import type { FactionName, StationArchetype } from './types';
+import { buildCustomsOutpostMesh } from './outpostMesh';
+import { OUTPOST_CONFIG } from './systemStructures';
+import type { FactionName, StationArchetype, StationMeshVariant } from './types';
 
 const _bayWorldPos = new THREE.Vector3();
 const _bayNormal = new THREE.Vector3();
@@ -28,6 +30,7 @@ export class Station {
   public name = 'LAVE ORBITAL // TERRAN DIRECTORATE CORIOLIS TRADE HUB';
   public faction: FactionName = 'The Terran Directorate';
   public archetype: StationArchetype = 'coriolis';
+  public meshVariant: StationMeshVariant = 'archetype';
   public collisionRadius = 152;
 
   private readonly spinGroup: THREE.Group;
@@ -47,7 +50,8 @@ export class Station {
   constructor(
     position = new THREE.Vector3(0, 0, -680),
     faction: FactionName = 'The Terran Directorate',
-    archetype: StationArchetype = 'coriolis'
+    archetype: StationArchetype = 'coriolis',
+    meshVariant: StationMeshVariant = 'archetype'
   ) {
     this.group = new THREE.Group();
     this.group.position.copy(position);
@@ -72,26 +76,28 @@ export class Station {
     this.distantCueSprite.scale.set(280, 280, 1);
     this.group.add(this.distantCueSprite);
 
-    this.configure(faction, archetype, this.name);
+    this.configure(faction, archetype, this.name, meshVariant);
   }
 
   public configure(
     faction: FactionName,
     archetype: StationArchetype,
-    stationName?: string
+    stationName?: string,
+    meshVariant: StationMeshVariant = this.meshVariant
   ): void {
     this.faction = faction;
     this.archetype = archetype;
+    this.meshVariant = meshVariant;
     if (stationName) {
       this.name = stationName;
     }
 
-    const key = `${faction}::${archetype}`;
+    const key = `${faction}::${archetype}::${meshVariant}`;
     if (this.builtKey === key) {
       return;
     }
     this.builtKey = key;
-    this.rebuildGeometry(faction, archetype);
+    this.rebuildGeometry(faction, archetype, meshVariant);
   }
 
   private trackGeo<T extends THREE.BufferGeometry>(geo: T): T {
@@ -198,13 +204,39 @@ export class Station {
     };
   }
 
-  private rebuildGeometry(faction: FactionName, archetype: StationArchetype): void {
+  private rebuildGeometry(
+    faction: FactionName,
+    archetype: StationArchetype,
+    meshVariant: StationMeshVariant = 'archetype'
+  ): void {
     this.disposeCurrentMeshes();
 
     const spec = getFactionSpec(faction);
     this.beaconCadence = spec.palette.beaconCadence;
     this.distantCueMat.color.setHex(spec.palette.primaryGlowHex);
     const mats = this.createMaterials(faction);
+
+    // Secondary Customs Outpost variant: compact security checkpoint + docking bay
+    if (meshVariant === 'customs_outpost') {
+      this.baseRotationSpeed = 0.08 * spec.palette.spinMultiplier;
+      this.collisionRadius = OUTPOST_CONFIG.collisionRadiusM;
+      buildCustomsOutpostMesh(mats, {
+        spinGroup: this.spinGroup,
+        trackGeo: (geo) => this.trackGeo(geo),
+        trackMat: (mat) => this.trackMat(mat),
+        strobeMeshes: this.strobeMeshes,
+        setCounterSpinGroup: (grp) => {
+          this.counterSpinGroup = grp;
+        },
+      });
+      this.buildDockingBayModule(
+        OUTPOST_CONFIG.bayFrontZ,
+        mats,
+        6,
+        OUTPOST_CONFIG.bayCollarRadius
+      );
+      return;
+    }
 
     const archetypeSpinBase =
       archetype === 'torus'
@@ -929,5 +961,13 @@ export class Station {
       position: _bayWorldPos.clone(),
       outwardNormal: _bayNormal.clone(),
     };
+  }
+
+  /** Releases all geometries, materials, and sprite textures owned by this station instance. */
+  public dispose(): void {
+    this.disposeCurrentMeshes();
+    this.distantCueMat.map?.dispose();
+    this.distantCueMat.dispose();
+    this.group.clear();
   }
 }
