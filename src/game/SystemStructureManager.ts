@@ -5,6 +5,11 @@ import { Station } from './Station';
 import { DEFAULT_STATION_STRUCTURE_ID, STRUCTURE_REGISTRY } from './stationServices';
 import type { SystemLayoutPlan } from './systemLayout';
 import {
+  HIDEOUT_CONFIG,
+  getSystemHideoutPlacement,
+  isStructureDiscovered,
+} from './hideoutStructures';
+import {
   OUTPOST_CONFIG,
   getSystemOutpostPlacement,
   resolveDockedStructureForSystem,
@@ -48,6 +53,7 @@ export interface StructureInstanceLike {
     posOut: THREE.Vector3,
     normalOut: THREE.Vector3
   ): void;
+  setBeaconsLit?(lit: boolean): void;
   dispose(): void;
 }
 
@@ -81,6 +87,8 @@ export interface StructurePlacementPlan {
   readonly hailRequiresNearest: boolean;
   readonly autoDockAlert: string;
   readonly dockingTargetName?: string;
+  readonly hiddenUntilDiscovered?: boolean;
+  readonly detectionRangeM?: number;
 }
 
 export interface StructureBuilderSpec {
@@ -93,17 +101,20 @@ export interface StructureBuilderSpec {
   readonly hailRequiresNearest: boolean;
   readonly autoDockAlert: string;
   readonly dockingTargetName?: string;
+  readonly hiddenUntilDiscovered?: boolean;
+  readonly detectionRangeM?: number;
   readonly buildPlacement: (
     system: StarSystem,
     layout: SystemLayoutPlan,
-    rng?: () => number
+    rng?: () => number,
+    outpostPosition?: Vec3Like | null
   ) => StructurePlacementPlan | null;
   readonly buildDisplayName: (system: StarSystem) => string;
   readonly buildSubtitle: (system: StarSystem) => string;
   readonly buildApproachHail: (
     system: StarSystem,
     factionReputation: number
-  ) => StructureApproachHail;
+  ) => StructureApproachHail | null;
 }
 
 export interface StructureWaypointEntry {
@@ -140,6 +151,9 @@ export interface LiveStructureRecord {
   readonly hailRequiresNearest: boolean;
   readonly autoDockAlert: string;
   readonly dockingTargetName?: string;
+  readonly hiddenUntilDiscovered: boolean;
+  readonly detectionRangeM: number;
+  discovered: boolean;
   approachHailed: boolean;
   /** Reused bay transform view updated in place with zero allocations. */
   getBayWorldTransform: () => DockingBayTransformView;
@@ -177,12 +191,21 @@ export interface StructureRadarInput {
 }
 
 /**
- * Canonical evaluation & waypoint order for dockable in-system structures.
+ * Canonical evaluation & waypoint order for charted/public dockable in-system structures.
  * Primary orbital station is always first so tie-breaks and nav indexing remain stable.
  */
 export const STRUCTURE_TYPE_ORDER: readonly StationStructureId[] = [
   'orbital_station',
   'customs_outpost',
+] as const;
+
+/**
+ * Complete instantiation order including covert/discoverable structures.
+ * Preserves `STRUCTURE_TYPE_ORDER` prefix for deterministic tie-breaks.
+ */
+export const ALL_STRUCTURE_TYPE_ORDER: readonly StationStructureId[] = [
+  ...STRUCTURE_TYPE_ORDER,
+  'smuggler_hideout',
 ] as const;
 
 /**
@@ -288,6 +311,60 @@ export const STRUCTURE_BUILDERS: Readonly<Record<StationStructureId, StructureBu
       spoken: null,
     }),
   },
+  smuggler_hideout: {
+    structureId: 'smuggler_hideout',
+    waypointId: 'smuggler-hideout-bay',
+    radarMainId: 'smuggler-hideout-main',
+    radarBayId: 'smuggler-hideout-bay',
+    undockClearanceM: HIDEOUT_CONFIG.undockClearanceM,
+    approachHailRangeM: 0,
+    hailRequiresNearest: true,
+    autoDockAlert: "AUTO-DOCK ENGAGED — SMUGGLER'S HIDEOUT BAY",
+    dockingTargetName: "Smuggler's Hideout",
+    hiddenUntilDiscovered: true,
+    detectionRangeM: HIDEOUT_CONFIG.detectionRangeM,
+    buildDisplayName: (system) =>
+      `${system.name.toUpperCase()} SMUGGLER'S HIDEOUT // UNCHARTED`,
+    buildSubtitle: (system) => `Smuggler's Hideout · ${system.faction}`,
+    buildPlacement: (system, layout, rng, outpostPosition) => {
+      const hideoutPlacement = getSystemHideoutPlacement(
+        system,
+        layout,
+        outpostPosition ?? null,
+        rng
+      );
+      if (!hideoutPlacement) return null;
+      return {
+        structureId: 'smuggler_hideout',
+        displayName: hideoutPlacement.hudName,
+        faction: system.faction,
+        archetype: system.stationArchetype,
+        meshVariant: STRUCTURE_REGISTRY.smuggler_hideout.meshVariant,
+        position: {
+          x: hideoutPlacement.position.x,
+          y: hideoutPlacement.position.y,
+          z: hideoutPlacement.position.z,
+        },
+        lookTarget: {
+          x: hideoutPlacement.bayFacingTarget.x,
+          y: hideoutPlacement.bayFacingTarget.y,
+          z: hideoutPlacement.bayFacingTarget.z,
+        },
+        subtitle: `Smuggler's Hideout · ${system.faction}`,
+        waypointId: 'smuggler-hideout-bay',
+        radarMainId: 'smuggler-hideout-main',
+        radarBayId: 'smuggler-hideout-bay',
+        undockClearanceM: HIDEOUT_CONFIG.undockClearanceM,
+        approachHailRangeM: 0,
+        hailRequiresNearest: true,
+        autoDockAlert: "AUTO-DOCK ENGAGED — SMUGGLER'S HIDEOUT BAY",
+        dockingTargetName: "Smuggler's Hideout",
+        hiddenUntilDiscovered: true,
+        detectionRangeM: HIDEOUT_CONFIG.detectionRangeM,
+      };
+    },
+    buildApproachHail: () => null,
+  },
 };
 
 function dist3(a: Vec3Like, b: Vec3Like): number {
@@ -304,9 +381,13 @@ export function planSystemStructures(
   rng?: () => number
 ): StructurePlacementPlan[] {
   const plans: StructurePlacementPlan[] = [];
-  for (const structureId of STRUCTURE_TYPE_ORDER) {
-    const plan = STRUCTURE_BUILDERS[structureId].buildPlacement(system, layout, rng);
+  let outpostPos: Vec3Like | null = null;
+  for (const structureId of ALL_STRUCTURE_TYPE_ORDER) {
+    const plan = STRUCTURE_BUILDERS[structureId].buildPlacement(system, layout, rng, outpostPos);
     if (plan) {
+      if (plan.structureId === 'customs_outpost') {
+        outpostPos = plan.position;
+      }
       plans.push(plan);
     }
   }
@@ -435,6 +516,7 @@ export class SystemStructureManager {
   private readonly factory: StructureFactory;
   private entries: InternalStructureEntry[] = [];
   private liveRecords: LiveStructureRecord[] = [];
+  private discoveredRecords: LiveStructureRecord[] = [];
   private byId = new Map<StationStructureId, InternalStructureEntry>();
   private byWaypointId = new Map<string, InternalStructureEntry>();
   private massLockCache: MassLockBody[] = [];
@@ -450,6 +532,17 @@ export class SystemStructureManager {
     this.factory = factory;
   }
 
+  private rebuildDiscoveredCaches(): void {
+    this.discoveredRecords.length = 0;
+    this.radarEntriesCache.length = 0;
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      if (!entry.record.discovered) continue;
+      this.discoveredRecords.push(entry.record);
+      this.radarEntriesCache.push(entry.radarMainEntry, entry.radarBayEntry);
+    }
+  }
+
   /**
    * Disposes all structures from the previous system and creates + orients
    * all dockable structures defined for `system` and `layout`.
@@ -457,7 +550,8 @@ export class SystemStructureManager {
   public load(
     system: StarSystem,
     layout: SystemLayoutPlan,
-    rng?: () => number
+    rng?: () => number,
+    discoveredStructures?: readonly string[]
   ): readonly LiveStructureRecord[] {
     this.dispose();
 
@@ -489,6 +583,12 @@ export class SystemStructureManager {
       };
       station.getDockingBayWorldTransformInto(bayPosition, bayOutwardNormal);
 
+      const hiddenUntilDiscovered = Boolean(plan.hiddenUntilDiscovered);
+      const discovered =
+        !hiddenUntilDiscovered ||
+        isStructureDiscovered(discoveredStructures, system.id, plan.structureId);
+      station.setBeaconsLit?.(discovered);
+
       const record: LiveStructureRecord = {
         structureId: plan.structureId,
         station,
@@ -505,6 +605,9 @@ export class SystemStructureManager {
         hailRequiresNearest: plan.hailRequiresNearest,
         autoDockAlert: plan.autoDockAlert,
         dockingTargetName: plan.dockingTargetName,
+        hiddenUntilDiscovered,
+        detectionRangeM: plan.detectionRangeM ?? 0,
+        discovered,
         approachHailed: false,
         getBayWorldTransform: () => {
           station.getDockingBayWorldTransformInto(bayPosition, bayOutwardNormal);
@@ -561,10 +664,76 @@ export class SystemStructureManager {
       this.byId.set(plan.structureId, internal);
       this.byWaypointId.set(plan.waypointId, internal);
       this.massLockCache.push(massLockBody);
-      this.radarEntriesCache.push(radarMainEntry, radarBayEntry);
     }
 
+    this.rebuildDiscoveredCaches();
     return this.liveRecords;
+  }
+
+  /** Syncs persisted discovery flags onto currently loaded structures (e.g. save load). */
+  public syncDiscoveredStructures(
+    systemId: string,
+    discoveredStructures?: readonly string[]
+  ): void {
+    let changed = false;
+    for (let i = 0; i < this.entries.length; i++) {
+      const rec = this.entries[i].record;
+      if (!rec.hiddenUntilDiscovered) continue;
+      const shouldBeDiscovered = isStructureDiscovered(
+        discoveredStructures,
+        systemId,
+        rec.structureId
+      );
+      if (rec.discovered !== shouldBeDiscovered) {
+        rec.discovered = shouldBeDiscovered;
+        rec.station.setBeaconsLit?.(shouldBeDiscovered);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.rebuildDiscoveredCaches();
+    }
+  }
+
+  /** Explicitly reveals a hidden structure (lights beacons and unlocks nav/radar/docking). */
+  public markDiscovered(structureId: StationStructureId): boolean {
+    const entry = this.byId.get(structureId);
+    if (!entry || entry.record.discovered) return false;
+    entry.record.discovered = true;
+    entry.record.station.setBeaconsLit?.(true);
+    this.rebuildDiscoveredCaches();
+    return true;
+  }
+
+  /**
+   * Checks whether the ship has flown within sensor range of any undiscovered
+   * hidden structure in `systemId`. Marks at most one structure discovered and
+   * returns it, or `null` if none triggered (zero allocations per frame).
+   */
+  public evaluateDiscovery(
+    shipPosition: Vec3Like,
+    systemId: string,
+    discoveredStructures?: readonly string[]
+  ): LiveStructureRecord | null {
+    for (let i = 0; i < this.entries.length; i++) {
+      const rec = this.entries[i].record;
+      if (!rec.hiddenUntilDiscovered || rec.discovered || rec.detectionRangeM <= 0) {
+        continue;
+      }
+      if (isStructureDiscovered(discoveredStructures, systemId, rec.structureId)) {
+        rec.discovered = true;
+        rec.station.setBeaconsLit?.(true);
+        this.rebuildDiscoveredCaches();
+        continue;
+      }
+      if (dist3(shipPosition, rec.position) <= rec.detectionRangeM) {
+        rec.discovered = true;
+        rec.station.setBeaconsLit?.(true);
+        this.rebuildDiscoveredCaches();
+        return rec;
+      }
+    }
+    return null;
   }
 
   /**
@@ -618,6 +787,7 @@ export class SystemStructureManager {
     }
     this.entries = [];
     this.liveRecords = [];
+    this.discoveredRecords = [];
     this.byId.clear();
     this.byWaypointId.clear();
     this.massLockCache = [];
@@ -667,17 +837,19 @@ export class SystemStructureManager {
   public getNearestDockable(
     shipPosition: Vec3Like
   ): NearestStructureMatch<LiveStructureRecord> {
-    if (this.liveRecords.length === 0) {
+    const candidates =
+      this.discoveredRecords.length > 0 ? this.discoveredRecords : this.liveRecords;
+    if (candidates.length === 0) {
       throw new Error('SystemStructureManager has no loaded structures');
     }
     if (!this.nearestScratch) {
       this.nearestScratch = {
-        structureId: this.liveRecords[0].structureId,
-        record: this.liveRecords[0],
+        structureId: candidates[0].structureId,
+        record: candidates[0],
         distanceMeters: 0,
       };
     }
-    const result = selectNearestStructure(shipPosition, this.liveRecords, this.nearestScratch);
+    const result = selectNearestStructure(shipPosition, candidates, this.nearestScratch);
     return result!;
   }
 
@@ -708,28 +880,30 @@ export class SystemStructureManager {
     }
   }
 
-  /** Refreshes world bay positions and returns waypoint descriptors in canonical order. */
+  /** Refreshes world bay positions and returns discovered waypoint descriptors in canonical order. */
   public getWaypointEntries(): StructureWaypointEntry[] {
     const list: StructureWaypointEntry[] = [];
     for (let i = 0; i < this.entries.length; i++) {
       const entry = this.entries[i];
+      if (!entry.record.discovered) continue;
       entry.record.getBayWorldTransform();
       list.push(entry.waypointEntry);
     }
     return list;
   }
 
-  /** Looks up a live structure's waypoint/target descriptor by waypoint id (refreshes bay transform). */
+  /** Looks up a discovered structure's waypoint/target descriptor by waypoint id (refreshes bay transform). */
   public getTargetEntry(waypointId: string): StructureWaypointEntry | null {
     const entry = this.byWaypointId.get(waypointId);
-    if (!entry) return null;
+    if (!entry || !entry.record.discovered) return null;
     entry.record.getBayWorldTransform();
     return entry.waypointEntry;
   }
 
-  /** Refreshes world bay positions and returns reused radar descriptors (`main` + `bay` per structure). */
+  /** Refreshes world bay positions and returns reused radar descriptors for discovered structures. */
   public getRadarEntries(): readonly StructureRadarEntry[] {
     for (let i = 0; i < this.entries.length; i++) {
+      if (!this.entries[i].record.discovered) continue;
       this.entries[i].record.getBayWorldTransform();
     }
     return this.radarEntriesCache;
@@ -765,7 +939,7 @@ export class SystemStructureManager {
   ): StructureApproachHail | null {
     for (let i = 0; i < this.entries.length; i++) {
       const rec = this.entries[i].record;
-      if (rec.approachHailed) continue;
+      if (!rec.discovered || rec.approachHailed || rec.approachHailRangeM <= 0) continue;
       if (rec.hailRequiresNearest && nearestStructureId !== rec.structureId) continue;
       const dist = dist3(shipPosition, rec.position);
       if (dist <= rec.approachHailRangeM) {

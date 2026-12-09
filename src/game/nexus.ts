@@ -10,7 +10,13 @@ import { CRUISE_SPEED_MULTIPLIER } from './flightMath';
 import { distanceLY, type MultiHopRoutePlan } from './galaxy';
 import { sanitizeCaptainName, sanitizeShipCustomName } from './identity';
 import { getVisibleSystemPhenomena } from './phenomena';
-import { getCustomsOutpostDisplayName, hasCustomsOutpost } from './systemStructures';
+import {
+  getStationStructureSpec,
+  isSecondaryStationStructure,
+  resolveStationStructureId,
+} from './stationServices';
+import { hasSmugglerHideout, isStructureDiscovered } from './hideoutStructures';
+import { hasCustomsOutpost } from './systemStructures';
 import { formatStarTypeLabel } from './starCatalog';
 import {
   SHIP_CLASSES,
@@ -386,6 +392,7 @@ export interface NexusDatabaseSystemEntry {
   stationName: string;
   stationArchetypeLabel: string;
   hasCustomsOutpost: boolean;
+  hasDiscoveredSmugglerHideout: boolean;
   isCurrentSystem: boolean;
   discovered: boolean;
   marketLogged: boolean;
@@ -468,9 +475,11 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
     trading.customShipName ?? hud.customShipName
   );
 
-  const dockedAtOutpost =
-    hud.isDocked &&
-    (trading.structureId === 'customs_outpost' || hud.dockedStructureId === 'customs_outpost');
+  const resolvedDockedStructureId = resolveStationStructureId({
+    structureId: hud.dockedStructureId ?? trading.structureId,
+  });
+  const dockedAtSecondary = hud.isDocked && isSecondaryStationStructure(resolvedDockedStructureId);
+  const dockedStructureSpec = getStationStructureSpec(resolvedDockedStructureId);
 
   return {
     vesselInfo: {
@@ -480,8 +489,8 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
       shipClassName: spec.name,
       shipRole: spec.role,
       locationLabel: hud.isDocked
-        ? dockedAtOutpost
-          ? `Docked · ${currentSystem.name} Customs Outpost`
+        ? dockedAtSecondary
+          ? `Docked · ${currentSystem.name} ${dockedStructureSpec.label}`
           : `Docked · ${currentSystem.name} Orbital`
         : `In Flight · ${currentSystem.name} Sector`,
       isDocked: hud.isDocked,
@@ -531,13 +540,13 @@ export function selectNexusOverview(input: NexusSelectorInput): NexusOverviewDat
       techLevel: currentSystem.techLevel,
       stellarClass: currentSystem.stellarClass,
       dockedStationName: hud.isDocked
-        ? dockedAtOutpost
-          ? getCustomsOutpostDisplayName(currentSystem)
+        ? dockedAtSecondary
+          ? `${currentSystem.name} ${dockedStructureSpec.label}`
           : currentSystem.stationName
         : null,
       dockedStationArchetype: hud.isDocked
-        ? dockedAtOutpost
-          ? 'Customs Outpost'
+        ? dockedAtSecondary
+          ? dockedStructureSpec.label
           : stationArchetypeLabel
         : null,
     },
@@ -926,6 +935,9 @@ export function selectNexusDatabase(params: {
       stationName: sys.stationName,
       stationArchetypeLabel: getStationArchetypeLabel(sys.stationArchetype),
       hasCustomsOutpost: hasCustomsOutpost(sys),
+      hasDiscoveredSmugglerHideout:
+        hasSmugglerHideout(sys) &&
+        isStructureDiscovered(trading.discoveredStructures, sys.id, 'smuggler_hideout'),
       isCurrentSystem: sys.id === currentSystem.id,
       discovered,
       marketLogged,

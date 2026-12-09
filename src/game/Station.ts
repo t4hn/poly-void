@@ -6,6 +6,8 @@ import {
   createFlatMaterial,
 } from './LowPolyHelpers';
 import { computeLandmarkCueOpacityAndScale } from './spaceDepth';
+import { buildSmugglerHideoutMesh } from './hideoutMesh';
+import { HIDEOUT_CONFIG } from './hideoutStructures';
 import { buildCustomsOutpostMesh } from './outpostMesh';
 import { OUTPOST_CONFIG } from './systemStructures';
 import type { FactionName, StationArchetype, StationMeshVariant } from './types';
@@ -46,6 +48,7 @@ export class Station {
   private beaconCadence = 4.5;
   private elapsed = 0;
   private builtKey = '';
+  private beaconsLit = true;
 
   constructor(
     position = new THREE.Vector3(0, 0, -680),
@@ -98,6 +101,26 @@ export class Station {
     }
     this.builtKey = key;
     this.rebuildGeometry(faction, archetype, meshVariant);
+    this.applyBeaconsLitState();
+  }
+
+  /** Toggles docking beacons, strobes, and distant landmark cue (dark before discovery). */
+  public setBeaconsLit(lit: boolean): void {
+    this.beaconsLit = lit;
+    this.applyBeaconsLitState();
+  }
+
+  private applyBeaconsLitState(): void {
+    if (!this.beaconsLit) {
+      for (let i = 0; i < this.beaconStrips.length; i++) {
+        this.beaconStrips[i].emissiveIntensity = 0;
+      }
+      for (let i = 0; i < this.strobeMeshes.length; i++) {
+        this.strobeMeshes[i].emissiveIntensity = 0;
+      }
+      this.distantCueSprite.visible = false;
+      this.distantCueMat.opacity = 0;
+    }
   }
 
   private trackGeo<T extends THREE.BufferGeometry>(geo: T): T {
@@ -234,6 +257,32 @@ export class Station {
         mats,
         6,
         OUTPOST_CONFIG.bayCollarRadius
+      );
+      return;
+    }
+
+    // Secondary Smuggler's Hideout variant: camouflaged asteroid-rock base + rose/magenta beacons
+    if (meshVariant === 'smuggler_hideout') {
+      this.baseRotationSpeed = HIDEOUT_CONFIG.spinSpeedRadPerSec;
+      this.collisionRadius = HIDEOUT_CONFIG.collisionRadiusM;
+      this.distantCueMat.color.setHex(0xf43f5e);
+      const hideoutMats = buildSmugglerHideoutMesh({
+        spinGroup: this.spinGroup,
+        trackGeo: (geo) => this.trackGeo(geo),
+        trackMat: (mat) => this.trackMat(mat),
+        strobeMeshes: this.strobeMeshes,
+      });
+      this.buildDockingBayModule(
+        HIDEOUT_CONFIG.bayFrontZ,
+        {
+          ...mats,
+          armorMat: hideoutMats.scrapArmorMat,
+          trimMat: hideoutMats.trussMat,
+          primaryGlowMat: hideoutMats.roseBeaconMat,
+          secondaryGlowMat: hideoutMats.magentaBeaconMat,
+        },
+        6,
+        HIDEOUT_CONFIG.bayCollarRadius
       );
       return;
     }
@@ -917,6 +966,18 @@ export class Station {
     this.spinGroup.rotation.z += this.baseRotationSpeed * dt;
     if (this.counterSpinGroup) {
       this.counterSpinGroup.rotation.z -= this.baseRotationSpeed * 1.45 * dt;
+    }
+
+    if (!this.beaconsLit) {
+      for (let i = 0; i < this.beaconStrips.length; i++) {
+        this.beaconStrips[i].emissiveIntensity = 0;
+      }
+      for (let i = 0; i < this.strobeMeshes.length; i++) {
+        this.strobeMeshes[i].emissiveIntensity = 0;
+      }
+      this.distantCueSprite.visible = false;
+      this.distantCueMat.opacity = 0;
+      return;
     }
 
     // Sequential approach beacon wave so docking corridor reads clearly from afar

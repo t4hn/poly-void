@@ -33,6 +33,7 @@ import {
 } from './commercial';
 import { canJumpToSystem, MAX_JUMP_RANGE_LY } from './galaxy';
 import { getFactionSpec, getFactionStanding } from './factions';
+import { makeDiscoveredStructureKey } from './hideoutStructures';
 import {
   DEFAULT_CAPTAIN_NAME,
   DEFAULT_SHIP_CUSTOM_NAME,
@@ -226,6 +227,7 @@ export interface SpaceSimCallbacks {
     faction: FactionName,
     timedOut: boolean
   ) => PatrolScanResolutionResult | void;
+  onStructureDiscovered?: (systemId: string, structureId: StationStructureId) => void;
 }
 
 export class SpaceSimEngine {
@@ -238,6 +240,7 @@ export class SpaceSimEngine {
   private readonly structures = new SystemStructureManager();
   private dockedStructureId: StationStructureId = 'orbital_station';
   private autoDockStructureId: StationStructureId = 'orbital_station';
+  private discoveredStructures: string[] = [];
   private readonly planetSystem: PlanetSystem;
   private readonly ship: ShipController;
   private readonly asteroids: AsteroidField;
@@ -435,7 +438,7 @@ export class SpaceSimEngine {
     this.lockedWaypointId = 'station-bay';
 
     // Load and orient all dockable structures (main station + any secondary structures)
-    this.structures.load(system, this.systemLayout);
+    this.structures.load(system, this.systemLayout, undefined, this.discoveredStructures);
     this.dockedStructureId = 'orbital_station';
     this.autoDockStructureId = 'orbital_station';
 
@@ -550,6 +553,7 @@ export class SpaceSimEngine {
     factionReputation?: Partial<Record<FactionName, number>>;
     factionHostility?: Partial<Record<FactionName, number>>;
     careerFlightSec?: number;
+    discoveredStructures?: string[];
   }): void {
     this.credits = meta.credits;
     if (meta.cargo) {
@@ -577,6 +581,9 @@ export class SpaceSimEngine {
     if (typeof meta.careerFlightSec === 'number' && Number.isFinite(meta.careerFlightSec)) {
       this.careerFlightSec = Math.max(this.careerFlightSec, meta.careerFlightSec);
     }
+    if (Array.isArray(meta.discoveredStructures)) {
+      this.discoveredStructures = [...meta.discoveredStructures];
+    }
     this.shipId = meta.shipId ?? DEFAULT_SHIP_ID;
     if (meta.captainName !== undefined) {
       this.captainName = sanitizeCaptainName(meta.captainName);
@@ -597,6 +604,7 @@ export class SpaceSimEngine {
     } else {
       this.currentSystem = meta.system;
       this.structures.reconfigure(meta.system);
+      this.structures.syncDiscoveredStructures(meta.system.id, this.discoveredStructures);
       const starProfile = resolveSystemStarProfile(meta.system);
       const skyVoidHex = computeStarSkyVoidHex(
         starProfile.starType,
@@ -2587,6 +2595,29 @@ export class SpaceSimEngine {
         nearestClearance = clearance;
         nearestClosing = dist > 0.01 ? this.ship.velocity.dot(_toTarget) / dist : 0;
       }
+    }
+
+    // Generic hidden-structure sensor discovery hook (driven by SystemStructureManager)
+    const newlyDiscovered = this.structures.evaluateDiscovery(
+      this.ship.position,
+      this.currentSystem.id,
+      this.discoveredStructures
+    );
+    if (newlyDiscovered) {
+      const discoveryKey = makeDiscoveredStructureKey(
+        this.currentSystem.id,
+        newlyDiscovered.structureId
+      );
+      if (!this.discoveredStructures.includes(discoveryKey)) {
+        this.discoveredStructures.push(discoveryKey);
+      }
+      this.audio.playUiBlip('select');
+      this.computer.speak(SHIP_COMPUTER_LINES.hiddenDockingSignatureDetected);
+      this.setAlert(`HIDDEN DOCKING SIGNATURE DETECTED — ${newlyDiscovered.name}`, 4.5);
+      this.callbacks.onStructureDiscovered?.(
+        this.currentSystem.id,
+        newlyDiscovered.structureId
+      );
     }
 
     const nearest = this.structures.getNearestDockable(this.ship.position);

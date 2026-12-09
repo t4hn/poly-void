@@ -49,10 +49,13 @@ export {
 } from './trading/market';
 
 export {
+  type HideoutExchangeQuote,
   buyCommodity,
   buyMaxCommodity,
   collectSalvageOre,
+  getHideoutExchangeQuote,
   getMaxBuyableQuantity,
+  isBlackMarketExchangeCommodity,
   sellCommodity,
 } from './trading/cargoActions';
 

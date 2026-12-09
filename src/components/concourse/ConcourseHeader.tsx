@@ -1,5 +1,10 @@
 import React from 'react';
 import { formatCommanderCallsign } from '../../game/identity';
+import {
+  DEFAULT_STATION_STRUCTURE_ID,
+  getStationStructureSpec,
+  isSecondaryStationStructure,
+} from '../../game/stationServices';
 import type { FactionName, SecurityLevel, StationStructureId } from '../../game/types';
 import type { SaleToast } from '../TradingModal';
 
@@ -26,7 +31,7 @@ export interface ConcourseHeaderProps {
 
 export const ConcourseHeader: React.FC<ConcourseHeaderProps> = ({
   saleToast = null,
-  structureId = 'orbital_station',
+  structureId = DEFAULT_STATION_STRUCTURE_ID,
   systemName,
   stationArchetypeLabel,
   captainName,
@@ -44,6 +49,8 @@ export const ConcourseHeader: React.FC<ConcourseHeaderProps> = ({
   onOpenNexus,
   onUndock,
 }) => {
+  const structureSpec = getStationStructureSpec(structureId);
+  const isSecondary = isSecondaryStationStructure(structureId);
   return (
     <>
       {saleToast && (
@@ -83,8 +90,8 @@ export const ConcourseHeader: React.FC<ConcourseHeaderProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4 pb-3.5 border-b border-slate-700/70">
       <div>
         <div className="font-mono-tech text-[11px] tracking-[0.18em] uppercase text-[var(--hud-accent)]">
-          {structureId === 'customs_outpost'
-            ? `Docked · ${systemName} · Customs Outpost`
+          {isSecondary
+            ? `Docked · ${systemName} · ${structureSpec.label}`
             : `Docked · ${systemName} Orbital · ${stationArchetypeLabel}`}
         </div>
         <div
@@ -97,7 +104,7 @@ export const ConcourseHeader: React.FC<ConcourseHeaderProps> = ({
         </div>
         <div className="flex flex-wrap items-center gap-3 mt-1">
           <h2 className="text-xl md:text-2xl font-bold tracking-wide text-slate-50">
-            {structureId === 'customs_outpost' ? 'Customs Outpost' : 'Station Concourse'}
+            {structureSpec.headerLabel ?? (isSecondary ? structureSpec.label : 'Station Concourse')}
           </h2>
           <span
             data-testid="concourse-faction-badge"

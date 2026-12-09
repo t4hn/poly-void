@@ -92,11 +92,11 @@ export type ServiceId =
   | 'security'
   | 'blackMarket';
 
-export type StationStructureId = 'orbital_station' | 'customs_outpost';
+export type StationStructureId = 'orbital_station' | 'customs_outpost' | 'smuggler_hideout';
 
-export type StationDockStyle = 'coriolis_bay' | 'outpost_bay';
+export type StationDockStyle = 'coriolis_bay' | 'outpost_bay' | 'smuggler_hideout';
 
-export type StationMeshVariant = 'archetype' | 'customs_outpost';
+export type StationMeshVariant = 'archetype' | 'customs_outpost' | 'smuggler_hideout';
 
 export interface StationStructureSpec {
   id: StationStructureId;
@@ -104,6 +104,9 @@ export interface StationStructureSpec {
   services: readonly ServiceId[];
   dockStyle: StationDockStyle;
   meshVariant: StationMeshVariant;
+  concourseTabLabel?: string;
+  headerLabel?: string;
+  hudServicesLabel?: string;
 }
 
 export type EconomyType =
@@ -454,6 +457,7 @@ export interface TradingState {
   contractsSystemId?: string;
   completedContractsCount?: number;
   discoveredSystemIds?: string[];
+  discoveredStructures?: string[];
   visitedMarkets?: Record<string, VisitedMarketRecord>;
   factionReputation?: Partial<Record<FactionName, number>>;
   factionHostility?: Partial<Record<FactionName, number>>;

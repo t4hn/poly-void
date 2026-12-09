@@ -82,8 +82,21 @@ export const MarketCommodityRow: React.FC<MarketCommodityRowProps> = ({
       </div>
 
       <div className="col-span-3 sm:col-span-2 text-right font-mono-tech tabular-nums">
-        <div className="text-amber-300 font-semibold">{item.price.toFixed(1)} Cr</div>
-        <div className="text-[10px] text-slate-400">{trendLabel}</div>
+        {typeof row.buyPrice === 'number' && typeof row.sellPrice === 'number' ? (
+          <>
+            <div className="text-rose-200 font-semibold text-xs">
+              Buy {row.buyPrice.toFixed(1)} Cr
+            </div>
+            <div className="text-emerald-300 font-semibold text-[11px]">
+              Sell {row.sellPrice.toFixed(1)} Cr
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="text-amber-300 font-semibold">{item.price.toFixed(1)} Cr</div>
+            <div className="text-[10px] text-slate-400">{trendLabel}</div>
+          </>
+        )}
       </div>
 
       <div className="col-span-3 sm:col-span-2 text-right font-mono-tech text-xs text-slate-300 tabular-nums">

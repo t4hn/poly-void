@@ -1,6 +1,55 @@
-import type { CargoManifest, SalvageCommodityId, TradingState } from '../types';
+import { HIDEOUT_CONFIG } from '../hideoutStructures';
+import { isDedicatedBlackMarketDock } from '../stationServices';
+import type {
+  CargoManifest,
+  CommodityMarketItem,
+  FactionName,
+  SalvageCommodityId,
+  StationArchetype,
+  TradingState,
+} from '../types';
 import { getCargoUsed } from './commodities';
-import { getCommodityLegality, isFreeportStation } from './legality';
+import {
+  getCommodityLegality,
+  isCoreBlackMarketCommodity,
+  isFreeportStation,
+} from './legality';
+
+/**
+ * Returns true if `commodityId` is traded at a contraband-only black-market
+ * exchange (such as a Smuggler's Hideout): either a core black-market good
+ * (`category === 'Contraband'`) or illegal under the system's controlling faction.
+ */
+export function isBlackMarketExchangeCommodity(
+  commodityId: string,
+  faction?: FactionName,
+  stationArchetype?: StationArchetype
+): boolean {
+  if (isCoreBlackMarketCommodity(commodityId)) {
+    return true;
+  }
+  return getCommodityLegality(commodityId, faction, stationArchetype) === 'contraband';
+}
+
+export interface HideoutExchangeQuote {
+  buyPrice: number;
+  sellPrice: number;
+  visibleStock: number;
+}
+
+/**
+ * Computes the black-market hideout buy/sell spread and visible stock window
+ * against a main-market item from the system's single shared market.
+ */
+export function getHideoutExchangeQuote(
+  item: Pick<CommodityMarketItem, 'price' | 'stock'>
+): HideoutExchangeQuote {
+  return {
+    buyPrice: Math.round(item.price * HIDEOUT_CONFIG.buyPriceMultiplier * 10) / 10,
+    sellPrice: Math.round(item.price * HIDEOUT_CONFIG.sellPriceMultiplier * 10) / 10,
+    visibleStock: Math.max(0, Math.floor(item.stock * HIDEOUT_CONFIG.stockMultiplier)),
+  };
+}
 
 export function buyCommodity(
   state: TradingState,
@@ -10,31 +59,50 @@ export function buyCommodity(
   if (quantity <= 0) return { state, ok: false, error: 'Invalid quantity' };
   const item = state.market.find((m) => m.id === commodityId);
   if (!item) return { state, ok: false, error: 'Commodity not listed' };
-  const freeport = isFreeportStation(state);
-  const legality =
-    item.legality ?? getCommodityLegality(commodityId, state.faction, state.stationArchetype);
-  if (!freeport && legality === 'contraband') {
-    return {
-      state,
-      ok: false,
-      error: `${item.name} is contraband under ${state.faction ?? 'local'} customs`,
-    };
+
+  const dedicatedBlackMarket = isDedicatedBlackMarketDock(state.structureId);
+  let unitPrice = item.price;
+  let availableStock = item.stock;
+
+  if (dedicatedBlackMarket) {
+    if (!isBlackMarketExchangeCommodity(commodityId, state.faction, state.stationArchetype)) {
+      return {
+        state,
+        ok: false,
+        error: `${item.name} is not traded at this black market`,
+      };
+    }
+    const quote = getHideoutExchangeQuote(item);
+    unitPrice = quote.buyPrice;
+    availableStock = quote.visibleStock;
+  } else {
+    const freeport = isFreeportStation(state);
+    const legality =
+      item.legality ?? getCommodityLegality(commodityId, state.faction, state.stationArchetype);
+    if (!freeport && legality === 'contraband') {
+      return {
+        state,
+        ok: false,
+        error: `${item.name} is contraband under ${state.faction ?? 'local'} customs`,
+      };
+    }
   }
-  if (item.stock < quantity) return { state, ok: false, error: 'Insufficient station stock' };
+
+  if (availableStock < quantity) return { state, ok: false, error: 'Insufficient station stock' };
 
   const freeSpace = state.cargoCapacity - getCargoUsed(state.cargo);
   if (freeSpace < quantity) return { state, ok: false, error: 'Cargo hold full' };
 
-  const totalCost = Math.round(item.price * quantity * 10) / 10;
+  const totalCost = Math.round(unitPrice * quantity * 10) / 10;
   if (state.credits + 0.001 < totalCost) {
     return { state, ok: false, error: 'Insufficient credits' };
   }
 
   const prevOwned = state.cargo[commodityId] ?? 0;
-  const prevAvg = state.avgCostBasis[commodityId] ?? item.price;
+  const prevAvg = state.avgCostBasis[commodityId] ?? unitPrice;
   const newQty = prevOwned + quantity;
   const weightedAvg =
-    Math.round(((prevOwned * prevAvg + quantity * item.price) / newQty) * 10) / 10;
+    Math.round(((prevOwned * prevAvg + quantity * unitPrice) / newQty) * 10) / 10;
 
   const nextCargo: CargoManifest = {
     ...state.cargo,
@@ -45,7 +113,7 @@ export function buyCommodity(
     [commodityId]: weightedAvg,
   };
   const nextMarket = state.market.map((m) =>
-    m.id === commodityId ? { ...m, stock: m.stock - quantity } : m
+    m.id === commodityId ? { ...m, stock: Math.max(0, m.stock - quantity) } : m
   );
 
   return {
@@ -63,9 +131,23 @@ export function buyCommodity(
 export function getMaxBuyableQuantity(state: TradingState, commodityId: string): number {
   const item = state.market.find((m) => m.id === commodityId);
   if (!item || item.price <= 0) return 0;
+
+  let unitPrice = item.price;
+  let availableStock = item.stock;
+
+  if (isDedicatedBlackMarketDock(state.structureId)) {
+    if (!isBlackMarketExchangeCommodity(commodityId, state.faction, state.stationArchetype)) {
+      return 0;
+    }
+    const quote = getHideoutExchangeQuote(item);
+    unitPrice = quote.buyPrice;
+    availableStock = quote.visibleStock;
+  }
+
+  if (unitPrice <= 0) return 0;
   const freeSpace = Math.max(0, state.cargoCapacity - getCargoUsed(state.cargo));
-  const affordable = Math.floor((state.credits + 0.001) / item.price);
-  return Math.max(0, Math.min(item.stock, freeSpace, affordable));
+  const affordable = Math.floor((state.credits + 0.001) / unitPrice);
+  return Math.max(0, Math.min(availableStock, freeSpace, affordable));
 }
 
 export function buyMaxCommodity(
@@ -97,22 +179,39 @@ export function sellCommodity(
   if (!item) {
     return { state, ok: false, revenue: 0, netProfit: 0, error: 'Commodity not traded here' };
   }
-  const freeport = isFreeportStation(state);
-  const legality =
-    item.legality ?? getCommodityLegality(commodityId, state.faction, state.stationArchetype);
-  if (!freeport && legality === 'contraband') {
-    return {
-      state,
-      ok: false,
-      revenue: 0,
-      netProfit: 0,
-      error: `${item.name} is contraband here — fence at a Freeport black market`,
-    };
+
+  const dedicatedBlackMarket = isDedicatedBlackMarketDock(state.structureId);
+  let unitPrice = item.price;
+
+  if (dedicatedBlackMarket) {
+    if (!isBlackMarketExchangeCommodity(commodityId, state.faction, state.stationArchetype)) {
+      return {
+        state,
+        ok: false,
+        revenue: 0,
+        netProfit: 0,
+        error: `${item.name} is not traded at this black market`,
+      };
+    }
+    unitPrice = getHideoutExchangeQuote(item).sellPrice;
+  } else {
+    const freeport = isFreeportStation(state);
+    const legality =
+      item.legality ?? getCommodityLegality(commodityId, state.faction, state.stationArchetype);
+    if (!freeport && legality === 'contraband') {
+      return {
+        state,
+        ok: false,
+        revenue: 0,
+        netProfit: 0,
+        error: `${item.name} is contraband here — fence at a Freeport black market`,
+      };
+    }
   }
 
-  const revenue = Math.round(item.price * quantity * 10) / 10;
-  const costBasis = state.avgCostBasis[commodityId] ?? item.price;
-  const netProfit = Math.round((item.price - costBasis) * quantity * 10) / 10;
+  const revenue = Math.round(unitPrice * quantity * 10) / 10;
+  const costBasis = state.avgCostBasis[commodityId] ?? unitPrice;
+  const netProfit = Math.round((unitPrice - costBasis) * quantity * 10) / 10;
 
   const remaining = owned - quantity;
   const nextCargo: CargoManifest = { ...state.cargo };

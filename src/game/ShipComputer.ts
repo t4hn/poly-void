@@ -9,6 +9,7 @@ export const SHIP_COMPUTER_LINES = {
   autoDockEngaged: 'Auto-dock engaged',
   dockingComplete: 'Docking complete',
   hyperspaceComplete: 'Hyperspace jump complete',
+  hiddenDockingSignatureDetected: 'Hidden docking signature detected',
 } as const;
 
 export interface SpeechUtteranceLike {

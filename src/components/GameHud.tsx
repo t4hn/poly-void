@@ -6,6 +6,11 @@ import {
   MOUSE_DEADZONE_PX,
 } from '../game/flightMath';
 import { formatCommanderCallsign } from '../game/identity';
+import {
+  getStationStructureSpec,
+  isSecondaryStationStructure,
+  structureHasBlackMarket,
+} from '../game/stationServices';
 import type { PatrolScanResolutionChoice } from '../game/trading';
 import type { HudSnapshot } from '../game/types';
 
@@ -1214,33 +1219,53 @@ export const GameHud: React.FC<GameHudProps> = ({
               </span>
             </div>
 
-            {/* Customs Outpost Target Readout */}
-            {target?.structureId === 'customs_outpost' && (
-              <div
-                data-testid="hud-outpost-info"
-                className="mt-2 pt-1.5 border-t border-sky-500/35 space-y-1 font-mono-tech text-[10px]"
-              >
-                <div className="flex justify-between items-center gap-2">
-                  <span className="text-slate-400">TYPE</span>
-                  <span className="text-sky-200 font-semibold">CUSTOMS OUTPOST</span>
-                </div>
-                {target.faction && (
+            {/* Secondary Structure Target Readout (spec-driven) */}
+            {target?.structureId && isSecondaryStationStructure(target.structureId) && (() => {
+              const structSpec = getStationStructureSpec(target.structureId);
+              const isBlackMarket = structureHasBlackMarket(structSpec);
+              return (
+                <div
+                  data-testid={
+                    isBlackMarket ? 'hud-hideout-info' : 'hud-outpost-info'
+                  }
+                  className={`mt-2 pt-1.5 border-t space-y-1 font-mono-tech text-[10px] ${
+                    isBlackMarket ? 'border-rose-500/40' : 'border-sky-500/35'
+                  }`}
+                >
                   <div className="flex justify-between items-center gap-2">
-                    <span className="text-slate-400">AUTHORITY</span>
+                    <span className="text-slate-400">TYPE</span>
                     <span
-                      className="font-semibold truncate"
-                      style={{ color: getFactionSpec(target.faction).badgeColorCss }}
+                      className={`font-semibold ${
+                        isBlackMarket ? 'text-rose-200' : 'text-sky-200'
+                      }`}
                     >
-                      {target.faction}
+                      {structSpec.label.toUpperCase()}
                     </span>
                   </div>
-                )}
-                <div className="flex justify-between items-center gap-2">
-                  <span className="text-slate-400">SERVICES</span>
-                  <span className="text-amber-300 font-semibold">WARRANT DESK</span>
+                  {target.faction && (
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-slate-400">AUTHORITY</span>
+                      <span
+                        className="font-semibold truncate"
+                        style={{ color: getFactionSpec(target.faction).badgeColorCss }}
+                      >
+                        {target.faction}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-slate-400">SERVICES</span>
+                    <span
+                      className={`font-semibold ${
+                        isBlackMarket ? 'text-rose-300' : 'text-amber-300'
+                      }`}
+                    >
+                      {structSpec.hudServicesLabel ?? structSpec.label.toUpperCase()}
+                    </span>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Hostile Pirate Shield / Hull / Bounty Readout */}
             {target?.kind === 'pirate' && (

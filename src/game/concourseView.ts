@@ -13,7 +13,14 @@ import {
   getShipTradeInQuote,
   isShipSoldAtSystem,
 } from './ships';
-import { hasStationService } from './stationServices';
+import {
+  DEFAULT_STATION_STRUCTURE_ID,
+  getStationStructureSpec,
+  hasStationService,
+  isSecondaryStationStructure,
+  structureHasBlackMarket,
+  structureHasMarket,
+} from './stationServices';
 import {
   CARGO_UPGRADE_INCREMENT,
   CARGO_UPGRADE_MAX_TIER,
@@ -31,7 +38,9 @@ import {
   getEffectiveFuelCostPerLy,
   getEffectiveOutfittingCost,
   getEffectiveRepairCostPerPoint,
+  getHideoutExchangeQuote,
   getMaxBuyableQuantity,
+  isBlackMarketExchangeCommodity,
   isFreeportStation,
 } from './trading';
 import type {
@@ -51,10 +60,18 @@ import type {
   StarSystem,
   StationArchetype,
   StationStructureId,
+  StationStructureSpec,
   TradingState,
 } from './types';
 
-export type StationTab = 'market' | 'customs' | 'contracts' | 'shipyard' | 'refuel' | 'status';
+export type StationTab =
+  | 'market'
+  | 'blackMarket'
+  | 'customs'
+  | 'contracts'
+  | 'shipyard'
+  | 'refuel'
+  | 'status';
 
 export type ConcourseCategoryFilter = 'All' | CommodityCategory;
 
@@ -69,16 +86,19 @@ export function deriveConcourseTabs(params: {
   services: readonly ServiceId[];
   activeContractsCount: number;
   claimableCount: number;
+  structureId?: StationStructureId;
+  structureSpec?: Pick<StationStructureSpec, 'concourseTabLabel'>;
 }): ConcourseTabDef[] {
-  const { services, activeContractsCount, claimableCount } = params;
+  const { services, activeContractsCount, claimableCount, structureId, structureSpec } = params;
+  const spec = structureSpec ?? (structureId ? getStationStructureSpec(structureId) : undefined);
   const tabs: ConcourseTabDef[] = [];
 
-  const hasMarket =
-    hasStationService(services, 'market') || hasStationService(services, 'blackMarket');
-  if (hasMarket) {
+  if (hasStationService(services, 'market')) {
     tabs.push({ id: 'market', label: 'Commodity Market' });
+  } else if (hasStationService(services, 'blackMarket')) {
+    tabs.push({ id: 'blackMarket', label: spec?.concourseTabLabel ?? 'Black Market' });
   } else if (hasStationService(services, 'security')) {
-    tabs.push({ id: 'customs', label: 'Customs' });
+    tabs.push({ id: 'customs', label: spec?.concourseTabLabel ?? 'Customs' });
   }
 
   if (hasStationService(services, 'contracts')) {
@@ -135,6 +155,8 @@ export interface MarketRowViewModel {
   maxBuyable: number;
   canBuyOne: boolean;
   canSell: boolean;
+  buyPrice?: number;
+  sellPrice?: number;
 }
 
 export interface BuildMarketRowParams {
@@ -303,6 +325,72 @@ export function buildMarketExchangeView(params: {
   };
 }
 
+export interface BlackMarketExchangeViewModel {
+  rows: MarketRowViewModel[];
+  totalContrabandListed: number;
+}
+
+/**
+ * Pure view builder for a contraband-only black-market window onto the system's
+ * single market (e.g., Smuggler's Hideout). Applies hideout buy/sell spread and
+ * visible stock cap without creating a second market.
+ */
+export function buildBlackMarketExchangeView(params: {
+  trading: Pick<
+    TradingState,
+    'market' | 'cargo' | 'avgCostBasis' | 'credits' | 'cargoCapacity' | 'structureId' | 'faction' | 'stationArchetype'
+  >;
+  currentSystem: Pick<StarSystem, 'id' | 'faction' | 'stationArchetype'>;
+  selectedRouteDestSystem?: Pick<StarSystem, 'id' | 'name' | 'faction' | 'stationArchetype'> | null;
+}): BlackMarketExchangeViewModel {
+  const { trading, currentSystem, selectedRouteDestSystem } = params;
+  const cargoFree = trading.cargoCapacity - getCargoUsed(trading.cargo);
+  const contrabandItems = trading.market.filter((item) =>
+    isBlackMarketExchangeCommodity(item.id, currentSystem.faction, currentSystem.stationArchetype)
+  );
+
+  const rows: MarketRowViewModel[] = contrabandItems.map((item) => {
+    const quote = getHideoutExchangeQuote(item);
+    const owned = trading.cargo[item.id] ?? 0;
+    const baseRow = buildMarketRowViewModel({
+      item: { ...item, price: quote.buyPrice, stock: quote.visibleStock },
+      owned,
+      avgCost: trading.avgCostBasis[item.id],
+      credits: trading.credits,
+      cargoFree,
+      maxBuyable: getMaxBuyableQuantity(
+        {
+          ...(trading as TradingState),
+          faction: trading.faction ?? currentSystem.faction,
+          stationArchetype: trading.stationArchetype ?? currentSystem.stationArchetype,
+        },
+        item.id
+      ),
+      currentFaction: currentSystem.faction,
+      currentArchetype: currentSystem.stationArchetype,
+      isFreeport: true,
+      selectedRouteDestSystem,
+      currentSystemId: currentSystem.id,
+      inBlackMarketSection: true,
+    });
+
+    return {
+      ...baseRow,
+      buyPrice: quote.buyPrice,
+      sellPrice: quote.sellPrice,
+      stockLabel: `${quote.visibleStock}t`,
+      canBuyOne:
+        quote.visibleStock > 0 && cargoFree > 0 && trading.credits + 0.001 >= quote.buyPrice,
+      canSell: owned > 0,
+    };
+  });
+
+  return {
+    rows,
+    totalContrabandListed: rows.length,
+  };
+}
+
 export interface SecurityClearanceViewModel {
   heat: number;
   label: 'Clean' | 'Flagged' | 'Wanted' | 'Most Wanted';
@@ -319,10 +407,13 @@ export function buildSecurityClearanceView(
   isFreeport: boolean,
   structureId?: StationStructureId
 ): SecurityClearanceViewModel {
-  const isOutpost = structureId === 'customs_outpost';
-  const effectiveFreeport = !isOutpost && isFreeport;
+  const spec = getStationStructureSpec(structureId);
+  const isSecondary = isSecondaryStationStructure(structureId);
+  const isDedicatedBlackMarket = !structureHasMarket(spec) && structureHasBlackMarket(spec);
+  const isOutpost = isSecondary && !isDedicatedBlackMarket;
+  const effectiveFreeport = isDedicatedBlackMarket || (!isSecondary && isFreeport);
   const status = getBountyHeatStatus(bountyHeat, effectiveFreeport, structureId);
-  const mainStationStatus = getBountyHeatStatus(bountyHeat, false, 'orbital_station');
+  const mainStationStatus = getBountyHeatStatus(bountyHeat, false, DEFAULT_STATION_STRUCTURE_ID);
   return {
     heat: status.heat,
     label: status.label,

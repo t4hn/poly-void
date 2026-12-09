@@ -1449,6 +1449,13 @@ export const NexusOverlay: React.FC<NexusOverlayProps> = ({
                                 valueClass="text-sky-300"
                               />
                             )}
+                            {inspectedSystem.hasDiscoveredSmugglerHideout && (
+                              <TelemetryRow
+                                label="Hideout"
+                                value="Smuggler's Hideout · Black market & heat clearance"
+                                valueClass="text-rose-300"
+                              />
+                            )}
                             <TelemetryRow
                               label="Stellar Class"
                               value={inspectedSystem.stellarClassLabel ?? 'UNCHARTED — VISIT SYSTEM'}

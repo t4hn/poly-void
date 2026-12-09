@@ -1,5 +1,10 @@
 import type { FactionName, StarSystem, StationStructureId, Vec3Like } from './types';
 import type { SystemLayoutPlan } from './systemLayout';
+import {
+  getSmugglerHideoutDisplayName,
+  hasSmugglerHideout,
+  isStructureDiscovered,
+} from './hideoutStructures';
 import { isFreeportStation } from './trading/legality';
 
 /**
@@ -147,7 +152,8 @@ export function getSystemStructures(
     | 'stationArchetype'
     | 'stationName'
   >,
-  rng?: () => number
+  rng?: () => number,
+  options?: { includeHidden?: boolean; discoveredStructures?: readonly string[] }
 ): SystemStructureSummary[] {
   const structures: SystemStructureSummary[] = [
     {
@@ -163,6 +169,19 @@ export function getSystemStructures(
       id: 'customs_outpost',
       label: 'Customs Outpost',
       name: getCustomsOutpostDisplayName(system),
+      faction: system.faction,
+    });
+  }
+
+  if (
+    hasSmugglerHideout(system) &&
+    (options?.includeHidden ||
+      isStructureDiscovered(options?.discoveredStructures, system.id, 'smuggler_hideout'))
+  ) {
+    structures.push({
+      id: 'smuggler_hideout',
+      label: "Smuggler's Hideout",
+      name: getSmugglerHideoutDisplayName(system),
       faction: system.faction,
     });
   }
@@ -184,6 +203,9 @@ export function resolveDockedStructureForSystem(
 ): StationStructureId {
   if (candidateStructureId === 'customs_outpost' && hasCustomsOutpost(system, rng)) {
     return 'customs_outpost';
+  }
+  if (candidateStructureId === 'smuggler_hideout' && hasSmugglerHideout(system, rng)) {
+    return 'smuggler_hideout';
   }
   return 'orbital_station';
 }

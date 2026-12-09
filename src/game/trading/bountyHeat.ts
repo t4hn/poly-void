@@ -1,4 +1,9 @@
 import { addFactionHostility } from '../factions';
+import { HIDEOUT_CONFIG } from '../hideoutStructures';
+import {
+  isDedicatedBlackMarketDock,
+  isSecondaryStationStructure,
+} from '../stationServices';
 import { OUTPOST_CONFIG } from '../systemStructures';
 import type { StarSystem, StationStructureId, TradingState } from '../types';
 import { SMUGGLING_BALANCE_CONFIG } from './balanceConfig';
@@ -37,7 +42,15 @@ export function getBountyHeatStatus(
       heat * clrCfg.lawfulPerHeatCr +
       heat * heat * clrCfg.lawfulQuadraticCr;
     const lawfulCost = Math.max(clrCfg.lawfulMinCr, Math.round(rawLawful));
-    if (structureId === 'customs_outpost') {
+    if (isDedicatedBlackMarketDock(structureId)) {
+      const hideoutRatio =
+        HIDEOUT_CONFIG.hideoutHeatClearMultiplier /
+        OUTPOST_CONFIG.mainStationWarrantReferenceMultiplier;
+      clearanceCost = Math.max(
+        HIDEOUT_CONFIG.hideoutHeatMinCr,
+        Math.round(lawfulCost * hideoutRatio)
+      );
+    } else if (structureId === 'customs_outpost') {
       const outpostRatio =
         OUTPOST_CONFIG.outpostWarrantClearMultiplier /
         OUTPOST_CONFIG.mainStationWarrantReferenceMultiplier;
@@ -101,8 +114,9 @@ export function clearBountyHeatAtStation(
 ): { state: TradingState; ok: boolean; cost: number; error?: string } {
   const target = system ?? state;
   const structureId: StationStructureId | undefined = state.structureId ?? system?.structureId;
-  const isOutpost = structureId === 'customs_outpost';
-  const freeport = !isOutpost && isFreeportStation(target);
+  const isDedicatedBlackMarket = isDedicatedBlackMarketDock(structureId);
+  const isSecondary = isSecondaryStationStructure(structureId);
+  const freeport = isDedicatedBlackMarket || (!isSecondary && isFreeportStation(target));
   const status = getBountyHeatStatus(state.bountyHeat ?? 0, freeport, structureId);
   if (status.heat <= 0) {
     return { state, ok: false, cost: 0, error: 'No active bounty heat to clear' };

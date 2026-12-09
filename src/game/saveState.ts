@@ -11,6 +11,10 @@ import { DEFAULT_SHIP_ID, computeShipCapacities, isShipClassId } from './ships';
 import { sanitizeCaptainName, sanitizeShipCustomName } from './identity';
 import { isHudThemeId } from './themes';
 import { resolveStationStructureId } from './stationServices';
+import {
+  markStructureDiscovered,
+  sanitizeDiscoveredStructures,
+} from './hideoutStructures';
 import { resolveDockedStructureForSystem } from './systemStructures';
 import { isVisualQuality } from './spaceDepth';
 import type {
@@ -87,6 +91,7 @@ export interface SaveGameData {
   bountyHeat?: number;
   careerFlightSec?: number;
   structureId?: StationStructureId;
+  discoveredStructures?: string[];
 }
 
 export interface StorageLike {
@@ -253,6 +258,9 @@ export function serializeSaveState(
         10
     ),
     ...(trading.structureId ? { structureId: resolveStationStructureId({ structureId: trading.structureId }) } : {}),
+    ...(trading.discoveredStructures && trading.discoveredStructures.length > 0
+      ? { discoveredStructures: sanitizeDiscoveredStructures(trading.discoveredStructures) }
+      : {}),
   };
 }
 
@@ -472,6 +480,22 @@ export function restoreSaveWithStatus(
       ? data.sectorSeed
       : (sector[0]?.sectorSeed ?? DEFAULT_SECTOR_SEED);
 
+  const resolvedStructureId = resolveDockedStructureForSystem(
+    system,
+    typeof data.structureId === 'string'
+      ? resolveStationStructureId({ structureId: data.structureId })
+      : system.structureId
+  );
+  const sanitizedDiscoveredStructures = sanitizeDiscoveredStructures(
+    data.discoveredStructures,
+    sector
+  );
+  const discoveredStructures =
+    resolvedStructureId === 'smuggler_hideout'
+      ? markStructureDiscovered(sanitizedDiscoveredStructures, system.id, 'smuggler_hideout')
+          .nextKeys
+      : sanitizedDiscoveredStructures;
+
   return {
     status: 'ok',
     savedAt: typeof data.savedAt === 'number' ? data.savedAt : Date.now(),
@@ -498,12 +522,7 @@ export function restoreSaveWithStatus(
       techLevel: system.techLevel,
       faction: system.faction,
       stationArchetype: system.stationArchetype,
-      structureId: resolveDockedStructureForSystem(
-        system,
-        typeof data.structureId === 'string'
-          ? resolveStationStructureId({ structureId: data.structureId })
-          : system.structureId
-      ),
+      structureId: resolvedStructureId,
       securityLevel: system.securityLevel,
       bountyHeat: clampBountyHeat(typeof data.bountyHeat === 'number' ? data.bountyHeat : 0),
       market: createStationMarket(system, 1),
@@ -512,6 +531,7 @@ export function restoreSaveWithStatus(
       contractsSystemId,
       completedContractsCount,
       discoveredSystemIds,
+      discoveredStructures,
       visitedMarkets,
       factionReputation: sanitizeFactionReputation(data.factionReputation),
       factionHostility: sanitizeFactionHostility(data.factionHostility),

@@ -13,6 +13,7 @@ import {
   getFactionStanding,
   getStationArchetypeLabel,
 } from '../game/factions';
+import { hasSmugglerHideout, isStructureDiscovered } from '../game/hideoutStructures';
 import { hasCustomsOutpost } from '../game/systemStructures';
 import {
   DEFAULT_MAP_VIEWPORT,
@@ -72,6 +73,7 @@ interface GalaxyMapModalProps {
   bountyHeat?: number;
   activeContracts?: Contract[];
   discoveredSystemIds?: string[];
+  discoveredStructures?: string[];
   visitedMarkets?: Record<string, VisitedMarketRecord>;
   factionReputation?: Partial<Record<FactionName, number>>;
   factionHostility?: Partial<Record<FactionName, number>>;
@@ -111,6 +113,7 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
   bountyHeat = 0,
   activeContracts = [],
   discoveredSystemIds = ['sys-0'],
+  discoveredStructures = [],
   visitedMarkets = {},
   factionReputation = {},
   factionHostility = {},
@@ -1937,6 +1940,22 @@ export const GalaxyMapModal: React.FC<GalaxyMapModalProps> = ({
                       </span>
                     </div>
                   )}
+                  {hasSmugglerHideout(inspected) &&
+                    isStructureDiscovered(
+                      discoveredStructures,
+                      inspected.id,
+                      'smuggler_hideout'
+                    ) && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Hideout</span>
+                        <span
+                          data-testid="map-system-hideout"
+                          className="text-rose-300 font-semibold text-right"
+                        >
+                          Smuggler&apos;s Hideout · Black market &amp; heat clearance
+                        </span>
+                      </div>
+                    )}
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-400">Standing</span>
                     <span

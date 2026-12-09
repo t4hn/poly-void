@@ -111,8 +111,11 @@ import {
   getCargoUpgradeCost,
   getCommodityLegality,
   getContrabandInCargo,
+  getHideoutExchangeQuote,
   getInFlightPatrolContraband,
+  getMaxBuyableQuantity,
   getSystemTradeHints,
+  isBlackMarketExchangeCommodity,
   isFreeportStation,
   recordVisitedMarket,
   resolvePatrolScanAction,
@@ -247,11 +250,29 @@ import {
   DEFAULT_STATION_STRUCTURE_ID,
   STATION_STRUCTURES,
   STRUCTURE_REGISTRY,
+  getDockingActionPlan,
   getStationServices,
   getStationStructureSpec,
   hasStationService,
+  isSecondaryStationStructure,
   resolveStationStructureId,
+  structureHasBlackMarket,
+  structureHasMarket,
+  structureNeedsMarketSync,
+  structureRefreshesContracts,
 } from './stationServices';
+import {
+  HIDEOUT_CONFIG,
+  getSmugglerHideoutDisplayName,
+  getSystemHideoutPlacement,
+  hasSmugglerHideout,
+  isHideoutPositionSafe,
+  isStructureDiscovered,
+  makeDiscoveredStructureKey,
+  markStructureDiscovered,
+  parseDiscoveredStructureKey,
+  sanitizeDiscoveredStructures,
+} from './hideoutStructures';
 import {
   OUTPOST_CONFIG,
   getCustomsOutpostDisplayName,
@@ -263,6 +284,7 @@ import {
   resolveDockedStructureForSystem,
 } from './systemStructures';
 import {
+  buildBlackMarketExchangeView,
   buildContractsBoardView,
   buildMarketExchangeView,
   buildOutfittingView,
@@ -6691,4 +6713,591 @@ test('SystemStructureManager Phase 2: headless lifecycle disposes all structures
   assert.equal(mgr.group.children.length, 0);
   assert.equal(mgr.getStructures().length, 0);
 });
+
+test('Phase 1 service-driven structure behavior: tabs, docking plans, and labels derive from services for existing and hypothetical structures', () => {
+  // Existing main station (lawful + Freeport) and Customs Outpost docking action plans
+  const mainPlan = getDockingActionPlan('orbital_station');
+  assert.deepEqual(mainPlan, {
+    structureId: 'orbital_station',
+    syncMarket: true,
+    recordVisited: true,
+    refreshContracts: true,
+  });
+
+  const outpostPlan = getDockingActionPlan('customs_outpost');
+  assert.deepEqual(outpostPlan, {
+    structureId: 'customs_outpost',
+    syncMarket: false,
+    recordVisited: false,
+    refreshContracts: false,
+  });
+
+  assert.equal(isSecondaryStationStructure('orbital_station'), false);
+  assert.equal(isSecondaryStationStructure('customs_outpost'), true);
+  assert.equal(getStationStructureSpec('orbital_station').headerLabel, 'Station Concourse');
+  assert.equal(getStationStructureSpec('customs_outpost').headerLabel, 'Customs Outpost');
+  assert.equal(getStationStructureSpec('customs_outpost').hudServicesLabel, 'WARRANT DESK');
+
+  // Pure capability predicates work on arbitrary service arrays
+  assert.equal(structureHasMarket({ services: ['blackMarket', 'security'] }), false);
+  assert.equal(structureHasBlackMarket({ services: ['blackMarket', 'security'] }), true);
+  assert.equal(structureNeedsMarketSync({ services: ['blackMarket', 'security'] }), true);
+  assert.equal(structureRefreshesContracts({ services: ['blackMarket', 'security'] }), false);
+  assert.equal(structureNeedsMarketSync({ services: ['security'] }), false);
+
+  // Hypothetical blackMarket + security structure produces Black Market + Status tabs (no Commodity Market, no Customs)
+  const hideoutLikeTabs = deriveConcourseTabs({
+    services: ['blackMarket', 'security'],
+    activeContractsCount: 2,
+    claimableCount: 1,
+  });
+  assert.deepEqual(hideoutLikeTabs, [
+    { id: 'blackMarket', label: 'Black Market' },
+    { id: 'status', label: 'Status' },
+  ]);
+
+  // Hypothetical blackMarket-only structure produces Black Market + Status
+  const bmOnlyTabs = deriveConcourseTabs({
+    services: ['blackMarket'],
+    activeContractsCount: 0,
+    claimableCount: 0,
+    structureSpec: { concourseTabLabel: 'Shadow Exchange' },
+  });
+  assert.deepEqual(bmOnlyTabs, [
+    { id: 'blackMarket', label: 'Shadow Exchange' },
+    { id: 'status', label: 'Status' },
+  ]);
+
+  // Hypothetical security-only structure produces Customs + Status (or custom concourseTabLabel)
+  const securityOnlyTabs = deriveConcourseTabs({
+    services: ['security'],
+    activeContractsCount: 0,
+    claimableCount: 0,
+    structureId: 'customs_outpost',
+  });
+  assert.deepEqual(securityOnlyTabs, [
+    { id: 'customs', label: 'Customs' },
+    { id: 'status', label: 'Status' },
+  ]);
+
+  // Existing main station tabs unchanged
+  const mainTabs = deriveConcourseTabs({
+    services: getStationServices({ structureId: 'orbital_station', stationArchetype: 'coriolis', faction: 'The Terran Directorate' }),
+    activeContractsCount: 0,
+    claimableCount: 0,
+    structureId: 'orbital_station',
+  });
+  assert.deepEqual(
+    mainTabs.map((t) => t.id),
+    ['market', 'contracts', 'shipyard', 'refuel', 'status']
+  );
+});
+
+test("Smuggler's Hideout Phase 2: registry, eligibility by security/faction/outpost, deterministic non-overlapping placement, and save persistence", () => {
+  const sector = generateGalaxySector(1984);
+
+  // Registry & service resolution
+  const spec = getStationStructureSpec('smuggler_hideout');
+  assert.equal(spec.id, 'smuggler_hideout');
+  assert.equal(spec.label, "Smuggler's Hideout");
+  assert.deepEqual(spec.services, ['blackMarket', 'security']);
+  assert.equal(spec.dockStyle, 'smuggler_hideout');
+  assert.equal(spec.meshVariant, 'smuggler_hideout');
+
+  // Even in a lawful non-Freeport system, hideout resolves both blackMarket and security
+  const hideoutServices = getStationServices(
+    { structureId: 'smuggler_hideout' },
+    { faction: 'The Terran Directorate', stationArchetype: 'coriolis' }
+  );
+  assert.deepEqual(hideoutServices, ['blackMarket', 'security']);
+
+  // Docking action plan: syncs market & visited log, does NOT refresh contracts
+  assert.deepEqual(getDockingActionPlan('smuggler_hideout'), {
+    structureId: 'smuggler_hideout',
+    syncMarket: true,
+    recordVisited: true,
+    refreshContracts: false,
+  });
+
+  // Eligibility invariants across all 64 systems
+  let hideoutCount = 0;
+  let firstHideoutSystem: (typeof sector)[number] | null = null;
+  let firstNoHideoutSystem: (typeof sector)[number] | null = null;
+
+  for (const sys of sector) {
+    const present = hasSmugglerHideout(sys);
+    if (sys.securityLevel === 'High Security') {
+      assert.equal(present, false, `${sys.name} (High Sec) must never have a hideout`);
+    }
+    if (isFreeportStation(sys)) {
+      assert.equal(present, false, `${sys.name} (Freeport) must never have a hideout`);
+    }
+    if (hasCustomsOutpost(sys)) {
+      assert.equal(present, false, `${sys.name} (has Customs Outpost) must never also have a hideout`);
+    }
+    if (present) {
+      hideoutCount++;
+      if (!firstHideoutSystem) firstHideoutSystem = sys;
+      const layout = generateSystemLayout(sys);
+      const p1 = getSystemHideoutPlacement(sys, layout);
+      const p2 = getSystemHideoutPlacement(sys, layout);
+      assert.ok(p1);
+      assert.deepEqual(p1, p2, `${sys.name} hideout placement must be deterministic`);
+      assert.equal(
+        isHideoutPositionSafe(layout, p1.position, p1.hostClusterIndex),
+        true,
+        `${sys.name} hideout placement must clear every obstacle`
+      );
+      const arrivalDist = Math.hypot(
+        p1.position.x - layout.arrivalPosition.x,
+        p1.position.y - layout.arrivalPosition.y,
+        p1.position.z - layout.arrivalPosition.z
+      );
+      assert.ok(
+        arrivalDist > HIDEOUT_CONFIG.detectionRangeM,
+        `${sys.name} hideout must not spawn already inside detectionRangeM of arrival`
+      );
+    } else if (!firstNoHideoutSystem && !hasCustomsOutpost(sys)) {
+      firstNoHideoutSystem = sys;
+    }
+  }
+
+  assert.ok(hideoutCount >= 8 && hideoutCount <= 28, `expected balanced hideout count, got ${hideoutCount}`);
+  assert.ok(firstHideoutSystem);
+  assert.ok(firstNoHideoutSystem);
+
+  // Injectable RNG controls boundary rolls cleanly
+  const sampleLowSec = sector.find(
+    (s) => s.securityLevel === 'Low Security' && !isFreeportStation(s) && !hasCustomsOutpost(s)
+  )!;
+  assert.equal(hasSmugglerHideout(sampleLowSec, () => 0.1), true);
+  assert.equal(hasSmugglerHideout(sampleLowSec, () => 0.99), false);
+
+  // Discovery key helpers & sanitization
+  const key = makeDiscoveredStructureKey(firstHideoutSystem.id, 'smuggler_hideout');
+  assert.equal(key, `${firstHideoutSystem.id}:smuggler_hideout`);
+  assert.deepEqual(parseDiscoveredStructureKey(key), {
+    systemId: firstHideoutSystem.id,
+    structureId: 'smuggler_hideout',
+  });
+  assert.equal(parseDiscoveredStructureKey('badkey'), null);
+  assert.equal(parseDiscoveredStructureKey('sys-0:unknown_struct'), null);
+
+  const sanitized = sanitizeDiscoveredStructures(
+    [key, key, 'bad', 'sys-999:smuggler_hideout', 'sys-0:bogus', 42],
+    sector
+  );
+  assert.deepEqual(sanitized, [key]);
+  assert.equal(isStructureDiscovered(sanitized, firstHideoutSystem.id, 'smuggler_hideout'), true);
+  const markedAgain = markStructureDiscovered(sanitized, firstHideoutSystem.id, 'smuggler_hideout');
+  assert.equal(markedAgain.newlyDiscovered, false);
+  assert.deepEqual(markedAgain.nextKeys, [key]);
+
+  // Save/load roundtrip: legacy save defaults discoveredStructures to []
+  const legacySave = serializeSaveState(createInitialTradingState(firstHideoutSystem), firstHideoutSystem);
+  assert.equal(legacySave.discoveredStructures, undefined);
+  const restoredLegacy = restoreSaveWithStatus(legacySave, sector);
+  assert.equal(restoredLegacy.status, 'ok');
+  if (restoredLegacy.status === 'ok') {
+    assert.deepEqual(restoredLegacy.trading.discoveredStructures, []);
+    assert.equal(restoredLegacy.trading.structureId, 'orbital_station');
+  }
+
+  // Save/load preserves discoveredStructures and docked smuggler_hideout
+  const dockedHideoutState: TradingState = {
+    ...createInitialTradingState(firstHideoutSystem),
+    structureId: 'smuggler_hideout',
+    discoveredStructures: [key],
+  };
+  const savedHideout = serializeSaveState(dockedHideoutState, firstHideoutSystem);
+  assert.equal(savedHideout.version, CURRENT_SAVE_VERSION);
+  assert.equal(savedHideout.structureId, 'smuggler_hideout');
+  assert.deepEqual(savedHideout.discoveredStructures, [key]);
+  const restoredHideout = restoreSaveWithStatus(savedHideout, sector);
+  assert.equal(restoredHideout.status, 'ok');
+  if (restoredHideout.status === 'ok') {
+    assert.equal(restoredHideout.trading.structureId, 'smuggler_hideout');
+    assert.deepEqual(restoredHideout.trading.discoveredStructures, [key]);
+  }
+
+  // Docked smuggler_hideout in a system without one falls back to orbital_station
+  assert.equal(
+    resolveDockedStructureForSystem(firstNoHideoutSystem, 'smuggler_hideout'),
+    'orbital_station'
+  );
+  assert.equal(
+    resolveDockedStructureForSystem(firstHideoutSystem, 'smuggler_hideout'),
+    'smuggler_hideout'
+  );
+  assert.equal(
+    getSmugglerHideoutDisplayName(firstHideoutSystem),
+    `${firstHideoutSystem.name} Smuggler's Hideout`
+  );
+});
+
+test("Smuggler's Hideout Phase 3: hidden until within detectionRangeM, stays in collision/mass-lock, then unlocks nav/radar/nearest and beacons on discovery", () => {
+  const sector = generateGalaxySector(1984);
+  const hideoutSys = sector.find((s) => hasSmugglerHideout(s))!;
+  assert.ok(hideoutSys);
+  const layout = generateSystemLayout(hideoutSys);
+
+  const beaconStates: Array<{ variant: StationMeshVariant; lit: boolean }> = [];
+  const { factory: baseFactory } = createFakeStructureFactory();
+  const factory: StructureFactory = (pos, faction, archetype, variant) => {
+    const inst = baseFactory(pos, faction, archetype, variant);
+    const state = { variant, lit: true };
+    beaconStates.push(state);
+    return {
+      ...inst,
+      setBeaconsLit(lit: boolean) {
+        state.lit = lit;
+      },
+    };
+  };
+
+  const mgr = new SystemStructureManager(factory);
+  mgr.load(hideoutSys, layout, undefined, []);
+
+  // Physically present (collision & mass lock), beacons dark before discovery
+  assert.equal(mgr.getStructures().length, 2);
+  assert.equal(mgr.getCollisionBodies().length, 2);
+  assert.deepEqual(
+    mgr.getMassLockBodies().map((b) => b.id),
+    ['station-bay', 'smuggler-hideout-bay']
+  );
+  assert.equal(beaconStates[0].lit, true); // main station lit
+  assert.equal(beaconStates[1].lit, false); // hideout dark before discovery
+
+  // Hidden from waypoints, target lookup, radar, and nearest-dockable before discovery
+  const hideoutRecord = mgr.getStructure('smuggler_hideout')!;
+  assert.ok(hideoutRecord);
+  assert.equal(hideoutRecord.discovered, false);
+  assert.deepEqual(
+    mgr.getWaypointEntries().map((w) => w.id),
+    ['station-bay']
+  );
+  assert.equal(mgr.getTargetEntry('smuggler-hideout-bay'), null);
+  assert.deepEqual(
+    mgr.getRadarEntries().map((r) => r.id),
+    ['station-main', 'station-bay']
+  );
+  // Even right next to the undiscovered hideout, nearest dockable skips it until discovered
+  assert.equal(mgr.getNearestDockable(hideoutRecord.position).structureId, 'orbital_station');
+
+  // Outside detection range: does not trigger discovery
+  const outsidePos = {
+    x: hideoutRecord.position.x + HIDEOUT_CONFIG.detectionRangeM + 50,
+    y: hideoutRecord.position.y,
+    z: hideoutRecord.position.z,
+  };
+  assert.equal(mgr.evaluateDiscovery(outsidePos, hideoutSys.id, []), null);
+  assert.equal(hideoutRecord.discovered, false);
+
+  // Inside detection range: triggers discovery once, lights beacons, unlocks nav/radar/nearest
+  const insidePos = {
+    x: hideoutRecord.position.x + HIDEOUT_CONFIG.detectionRangeM - 10,
+    y: hideoutRecord.position.y,
+    z: hideoutRecord.position.z,
+  };
+  const discovered = mgr.evaluateDiscovery(insidePos, hideoutSys.id, []);
+  assert.ok(discovered);
+  assert.equal(discovered.structureId, 'smuggler_hideout');
+  assert.equal(hideoutRecord.discovered, true);
+  assert.equal(beaconStates[1].lit, true);
+
+  // Subsequent frame does not re-trigger
+  assert.equal(mgr.evaluateDiscovery(insidePos, hideoutSys.id, []), null);
+
+  // Now visible on waypoints, target lookup, radar, and nearest-dockable
+  assert.deepEqual(
+    mgr.getWaypointEntries().map((w) => w.id),
+    ['station-bay', 'smuggler-hideout-bay']
+  );
+  const targetEntry = mgr.getTargetEntry('smuggler-hideout-bay');
+  assert.ok(targetEntry);
+  assert.equal(targetEntry.structureId, 'smuggler_hideout');
+  assert.deepEqual(
+    mgr.getRadarEntries().map((r) => r.id),
+    ['station-main', 'station-bay', 'smuggler-hideout-main', 'smuggler-hideout-bay']
+  );
+  assert.equal(mgr.getNearestDockable(hideoutRecord.position).structureId, 'smuggler_hideout');
+  assert.equal(mgr.getDockingTargetName('smuggler_hideout'), "Smuggler's Hideout");
+
+  // Re-loading the system with persisted discovery key restores discovered state immediately
+  const key = makeDiscoveredStructureKey(hideoutSys.id, 'smuggler_hideout');
+  beaconStates.length = 0;
+  mgr.load(hideoutSys, layout, undefined, [key]);
+  assert.equal(mgr.getStructure('smuggler_hideout')?.discovered, true);
+  assert.equal(beaconStates[1].lit, true);
+  assert.deepEqual(
+    mgr.getWaypointEntries().map((w) => w.id),
+    ['station-bay', 'smuggler-hideout-bay']
+  );
+  mgr.dispose();
+});
+
+test("Smuggler's Hideout Phase 4: contraband-only exchange with spread, shared stock pool, and hideout heat laundering with Freeport hostility relief", () => {
+  const sector = generateGalaxySector(1984);
+  const hideoutSys = sector.find((s) => hasSmugglerHideout(s))!;
+  assert.ok(hideoutSys);
+
+  // Concourse tabs for Smuggler's Hideout: Black Market + Status ONLY
+  const hideoutServices = getStationServices(
+    { structureId: 'smuggler_hideout' },
+    hideoutSys
+  );
+  assert.deepEqual(hideoutServices, ['blackMarket', 'security']);
+  assert.deepEqual(
+    deriveConcourseTabs({
+      services: hideoutServices,
+      activeContractsCount: 3,
+      claimableCount: 1,
+      structureId: 'smuggler_hideout',
+    }),
+    [
+      { id: 'blackMarket', label: 'Black Market' },
+      { id: 'status', label: 'Status' },
+    ]
+  );
+
+  // Build hideout state on the exact same system market
+  const baseTrading = createInitialTradingState(hideoutSys);
+  const hideoutTrading: TradingState = {
+    ...baseTrading,
+    credits: 5000,
+    structureId: 'smuggler_hideout',
+    market: baseTrading.market.map((m) =>
+      m.id === 'narcotics' ? { ...m, price: 100, stock: 10 } : m
+    ),
+  };
+
+  // Black market view lists ONLY core contraband or faction-banned items
+  const bmView = buildBlackMarketExchangeView({
+    trading: hideoutTrading,
+    currentSystem: hideoutSys,
+  });
+  assert.ok(bmView.rows.length >= 3);
+  for (const row of bmView.rows) {
+    assert.equal(
+      isBlackMarketExchangeCommodity(row.item.id, hideoutSys.faction, hideoutSys.stationArchetype),
+      true
+    );
+    assert.equal(row.isBannedHere, false);
+    assert.equal(row.badgeKind, 'black_market');
+    assert.ok(typeof row.buyPrice === 'number');
+    assert.ok(typeof row.sellPrice === 'number');
+    assert.ok(row.buyPrice > row.sellPrice);
+  }
+  assert.equal(
+    bmView.rows.some((r) => r.item.id === 'food'),
+    false,
+    'legal staple goods must not appear in hideout exchange'
+  );
+
+  // Exact spread & visible stock math for narcotics (base price 100, stock 10)
+  const narcQuote = getHideoutExchangeQuote({ price: 100, stock: 10 });
+  assert.deepEqual(narcQuote, { buyPrice: 112, sellPrice: 88, visibleStock: 6 });
+
+  // Buying a legal commodity at the hideout is rejected
+  const legalBuy = buyCommodity(hideoutTrading, 'food', 1);
+  assert.equal(legalBuy.ok, false);
+
+  // Buying above visibleStock (6) is rejected even though main market stock is 10
+  assert.equal(getMaxBuyableQuantity(hideoutTrading, 'narcotics'), 6);
+  const overBuy = buyCommodity(hideoutTrading, 'narcotics', 7);
+  assert.equal(overBuy.ok, false);
+
+  // Buying 4t at hideout charges 4 * 112 = 448 Cr and reduces the SHARED main market stock 10 -> 6
+  const bought = buyCommodity(hideoutTrading, 'narcotics', 4);
+  assert.equal(bought.ok, true);
+  assert.equal(bought.state.credits, 5000 - 448);
+  assert.equal(bought.state.cargo.narcotics, 4);
+  assert.equal(bought.state.avgCostBasis.narcotics, 112);
+  assert.equal(
+    bought.state.market.find((m) => m.id === 'narcotics')?.stock,
+    6,
+    'buying at hideout must decrement shared system market stock'
+  );
+
+  // Selling 2t back at hideout pays 2 * 88 = 176 Cr (spread loss) and restores shared stock 6 -> 8
+  const sold = sellCommodity(bought.state, 'narcotics', 2);
+  assert.equal(sold.ok, true);
+  assert.equal(sold.revenue, 176);
+  assert.equal(sold.netProfit, -48);
+  assert.equal(sold.state.credits, 5000 - 448 + 176);
+  assert.equal(sold.state.market.find((m) => m.id === 'narcotics')?.stock, 8);
+
+  // Heat laundering: verify literal costs at heat = 50 across all 4 locations
+  // Lawful main station: 30 + 28*50 + 0.55*2500 = 2805 Cr
+  const lawful50 = getBountyHeatStatus(50, false, 'orbital_station');
+  const outpost50 = getBountyHeatStatus(50, false, 'customs_outpost');
+  const freeport50 = getBountyHeatStatus(50, true, 'orbital_station');
+  const hideout50 = getBountyHeatStatus(50, false, 'smuggler_hideout');
+  assert.equal(lawful50.clearanceCost, 2805);
+  assert.equal(outpost50.clearanceCost, Math.round(2805 * (2.2 / 3.0))); // 2057
+  assert.equal(freeport50.clearanceCost, Math.round(2805 * 0.72)); // 2020
+  assert.equal(hideout50.clearanceCost, Math.round(2805 * (2.0 / 3.0))); // 1870
+
+  // Security clearance view uses "Scrub ID" label at hideout
+  const secView = buildSecurityClearanceView(50, 5000, false, 'smuggler_hideout');
+  assert.equal(secView.buttonLabel, `Scrub ID (${hideout50.clearanceCost} Cr)`);
+  assert.equal(secView.isOutpost, false);
+
+  // Clearing heat at hideout applies Freeport hostility relief (-10, not lawful -25)
+  const wantedHideoutState: TradingState = {
+    ...hideoutTrading,
+    credits: 5000,
+    bountyHeat: 50,
+    factionHostility: { [hideoutSys.faction]: 35 },
+  };
+  const cleared = clearBountyHeatAtStation(wantedHideoutState, hideoutSys);
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.cost, hideout50.clearanceCost);
+  assert.equal(cleared.state.bountyHeat, 0);
+  assert.equal(cleared.state.credits, 5000 - hideout50.clearanceCost);
+  assert.equal(
+    cleared.state.factionHostility?.[hideoutSys.faction],
+    35 - SMUGGLING_BALANCE_CONFIG.clearance.freeportHostilityRelief
+  );
+});
+
+test("Smuggler's Hideout Phase 5: NEXUS Sector Database hides undiscovered hideouts and reveals discovered ones; Overview reflects docked hideout", () => {
+  const sector = generateGalaxySector(1984);
+  const hideoutSys = sector.find((s) => hasSmugglerHideout(s))!;
+  assert.ok(hideoutSys);
+
+  const undiscoveredTrading = createInitialTradingState(hideoutSys);
+  const dbBefore = selectNexusDatabase({
+    systems: sector,
+    currentSystem: hideoutSys,
+    trading: undiscoveredTrading,
+  });
+  const entryBefore = dbBefore.systems.find((s) => s.id === hideoutSys.id)!;
+  assert.equal(entryBefore.hasDiscoveredSmugglerHideout, false);
+  // No system in the entire sector leaks an undiscovered hideout
+  assert.equal(
+    dbBefore.systems.every((s) => !s.hasDiscoveredSmugglerHideout),
+    true
+  );
+
+  // Once discovered, ONLY that system's hideout is shown in NEXUS Sector DB
+  const key = makeDiscoveredStructureKey(hideoutSys.id, 'smuggler_hideout');
+  const discoveredTrading: TradingState = {
+    ...undiscoveredTrading,
+    structureId: 'smuggler_hideout',
+    discoveredStructures: [key],
+  };
+  const dbAfter = selectNexusDatabase({
+    systems: sector,
+    currentSystem: hideoutSys,
+    trading: discoveredTrading,
+  });
+  const entryAfter = dbAfter.systems.find((s) => s.id === hideoutSys.id)!;
+  assert.equal(entryAfter.hasDiscoveredSmugglerHideout, true);
+  assert.equal(
+    dbAfter.systems.filter((s) => s.hasDiscoveredSmugglerHideout).length,
+    1
+  );
+
+  // NEXUS Overview displays Smuggler's Hideout labels from the registry when docked there
+  const hud: HudSnapshot = {
+    phase: 'paused',
+    isDocked: true,
+    speedMps: 0,
+    maxSpeedMps: 360,
+    throttle: 0,
+    cruiseActive: false,
+    canEngageCruise: false,
+    massLockBodyName: null,
+    hull: 100,
+    maxHull: 100,
+    shield: 100,
+    maxShield: 100,
+    weaponHeat: 0,
+    credits: discoveredTrading.credits,
+    cargoUsed: 0,
+    cargoCapacity: 20,
+    fuel: 7,
+    maxFuel: 7,
+    currentSystemId: hideoutSys.id,
+    currentSystemName: hideoutSys.name,
+    currentSystemEconomy: hideoutSys.economy,
+    currentSystemSecurity: hideoutSys.securityLevel,
+    currentSystemFaction: hideoutSys.faction,
+    currentStationArchetype: hideoutSys.stationArchetype,
+    currentStationName: hideoutSys.stationName,
+    dockedStructureId: 'smuggler_hideout',
+    currentStellarClass: hideoutSys.stellarClass,
+    currentAnomalyType: hideoutSys.anomalyType,
+    currentAnomalyName: hideoutSys.anomalyName ?? null,
+    gravityPullPct: 0,
+    selectedJumpSystemName: null,
+    selectedJumpDistanceLY: null,
+    canJumpSelected: false,
+    autoDockActive: false,
+    canAutoDock: false,
+    hyperspaceCountdown: null,
+    hyperspaceFlash: 0,
+    isScoopingFuel: false,
+    sunDistanceMeters: 50000,
+    shipId: 'courier',
+    shipName: 'Courier',
+    captainName: 'Cmdr. Vega',
+    customShipName: 'Starling',
+    upgrades: discoveredTrading.upgrades,
+    asteroidsCleared: 0,
+    pirateKills: 0,
+    combatRank: 'Harmless',
+    activePirateCount: 0,
+    activePatrolCount: 0,
+    activeCommercialCount: 0,
+    hostileMarkers: [],
+    distanceFlownKm: 0,
+    invertPitch: false,
+    mouseSteerEnabled: true,
+    mouseSteerActive: false,
+    gimbalLocked: false,
+    cameraMode: 'cockpit',
+    visualQuality: 'high',
+    muted: false,
+    volume: 0.75,
+    voiceEnabled: true,
+    target: null,
+    waypoints: [],
+    lockedWaypointId: 'smuggler-hideout-bay',
+    docking: {
+      distanceMeters: 0,
+      speedMps: 0,
+      lateralOffset: 0,
+      facingAngleDeg: 0,
+      corridorAngleDeg: 0,
+      isSpeedSafe: true,
+      isCorridorAligned: true,
+      isOrientationAligned: true,
+      isReadyToDock: false,
+      isInsideBay: true,
+      statusLabel: 'DOCKED',
+    },
+    alertMessage: null,
+    activeContracts: [],
+    bountyHeat: 0,
+    patrolScanHail: null,
+  };
+
+  const overview = selectNexusOverview({
+    hud,
+    trading: discoveredTrading,
+    currentSystem: hideoutSys,
+    systems: sector,
+    selectedMapSystem: null,
+    routeDestSystem: null,
+    activeRoutePlan: null,
+  });
+  assert.equal(overview.vesselInfo.locationLabel, `Docked · ${hideoutSys.name} Smuggler's Hideout`);
+  assert.equal(overview.systemInfo.dockedStationName, `${hideoutSys.name} Smuggler's Hideout`);
+  assert.equal(overview.systemInfo.dockedStationArchetype, "Smuggler's Hideout");
+});
+
+
+
 

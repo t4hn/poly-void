@@ -146,7 +146,7 @@ export const TradingModal: React.FC<TradingModalProps> = ({
         )}
 
         <div className="flex-1 overflow-y-auto mt-4 pr-0.5">
-          {concourse.activeTab === 'market' && (hasStationService(concourse.services, 'market') || hasStationService(concourse.services, 'blackMarket')) && (
+          {concourse.activeTab === 'market' && hasStationService(concourse.services, 'market') && (
             <MarketPanel
               systemName={trading.systemName}
               totalGoodsCount={trading.market.length}
@@ -163,6 +163,28 @@ export const TradingModal: React.FC<TradingModalProps> = ({
               onBuyMax={onBuyMax}
               onSell={onSell}
             />
+          )}
+          {concourse.activeTab === 'blackMarket' && hasStationService(concourse.services, 'blackMarket') && (
+            <div data-testid="black-market-exchange-tab" className="space-y-4">
+              {hasStationService(concourse.services, 'security') && (
+                <SecurityPanel
+                  laundering
+                  factionName={currentSystem.faction}
+                  view={concourse.securityView}
+                  onClearBountyHeat={onClearBountyHeat}
+                />
+              )}
+              <BlackMarketPanel
+                testId="hideout-black-market-panel"
+                title="Smuggler's Hideout Black Market"
+                subtitle="Contraband only · +12% buy / -12% sell spread · Shared system stock · No dock penalties"
+                emptyMessage="No contraband listings available in this system's shadow exchange."
+                rows={concourse.blackMarketView?.rows ?? concourse.marketView.blackMarketRows}
+                onBuy={onBuy}
+                onBuyMax={onBuyMax}
+                onSell={onSell}
+              />
+            </div>
           )}
           {concourse.activeTab === 'customs' && hasStationService(concourse.services, 'security') && (
             <SecurityPanel

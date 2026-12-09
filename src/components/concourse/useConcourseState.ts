@@ -4,6 +4,7 @@ import {
   type ConcourseCategoryFilter,
   type ConcourseTabDef,
   type StationTab,
+  buildBlackMarketExchangeView,
   buildContractsBoardView,
   buildMarketExchangeView,
   buildOutfittingView,
@@ -22,7 +23,13 @@ import {
 } from '../../game/factions';
 import { sanitizeCaptainName, sanitizeShipCustomName } from '../../game/identity';
 import { getShipClassSpec } from '../../game/ships';
-import { getStationServices, hasStationService } from '../../game/stationServices';
+import {
+  DEFAULT_STATION_STRUCTURE_ID,
+  getStationServices,
+  getStationStructureSpec,
+  hasStationService,
+  structureHasMarket,
+} from '../../game/stationServices';
 import { getCargoUsed } from '../../game/trading';
 import type { ServiceId, StarSystem, TradingState } from '../../game/types';
 
@@ -43,7 +50,9 @@ export function useConcourseState({
   const [categoryFilter, setCategoryFilter] = useState<ConcourseCategoryFilter>('All');
   const [confirmReset, setConfirmReset] = useState(false);
 
-  const structureId = trading.structureId ?? currentSystem.structureId ?? 'orbital_station';
+  const structureId =
+    trading.structureId ?? currentSystem.structureId ?? DEFAULT_STATION_STRUCTURE_ID;
+  const structureSpec = getStationStructureSpec(structureId);
 
   const services: ServiceId[] = useMemo(
     () =>
@@ -59,8 +68,8 @@ export function useConcourseState({
   );
 
   const isFreeport = useMemo(
-    () => (structureId === 'customs_outpost' ? false : resolveConcourseFreeportFlag(currentSystem)),
-    [currentSystem, structureId]
+    () => (structureHasMarket(structureSpec) ? resolveConcourseFreeportFlag(currentSystem) : false),
+    [currentSystem, structureSpec]
   );
 
   const currentShip = getShipClassSpec(trading.shipId);
@@ -92,6 +101,18 @@ export function useConcourseState({
         blackMarketEnabled: hasStationService(services, 'blackMarket'),
       }),
     [trading, currentSystem, selectedRouteDestSystem, categoryFilter, isFreeport, services]
+  );
+
+  const blackMarketView = useMemo(
+    () =>
+      !structureHasMarket(structureSpec) && hasStationService(services, 'blackMarket')
+        ? buildBlackMarketExchangeView({
+            trading,
+            currentSystem,
+            selectedRouteDestSystem,
+          })
+        : null,
+    [trading, currentSystem, selectedRouteDestSystem, structureSpec, services]
   );
 
   const activeContracts = getActiveContracts(trading);
@@ -199,8 +220,9 @@ export function useConcourseState({
         services,
         activeContractsCount: activeContracts.length,
         claimableCount: contractsView.claimableCount,
+        structureId,
       }),
-    [services, activeContracts.length, contractsView.claimableCount]
+    [services, activeContracts.length, contractsView.claimableCount, structureId]
   );
 
   useEffect(() => {
@@ -237,6 +259,7 @@ export function useConcourseState({
     systemSecurity,
     securityView,
     marketView,
+    blackMarketView,
     contractsView,
     shipyardCards,
     outfittingView,
