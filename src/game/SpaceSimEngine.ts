@@ -32,7 +32,7 @@ import {
   getCommercialSpawnConfig,
 } from './commercial';
 import { canJumpToSystem, MAX_JUMP_RANGE_LY } from './galaxy';
-import { getApproachCommsHail, getFactionSpec, getFactionStanding, getStationArchetypeLabel } from './factions';
+import { getFactionSpec, getFactionStanding } from './factions';
 import {
   DEFAULT_CAPTAIN_NAME,
   DEFAULT_SHIP_CUSTOM_NAME,
@@ -77,7 +77,6 @@ import {
   formatStarTypeLabel,
   resolveSystemStarProfile,
 } from './starCatalog';
-import { Station } from './Station';
 import {
   generateRandomHyperspaceArrival,
   generateSystemLayout,
@@ -85,10 +84,9 @@ import {
 } from './systemLayout';
 import {
   OUTPOST_CONFIG,
-  getSystemOutpostPlacement,
   isInsideCustomsZone,
-  resolveDockedStructureForSystem,
 } from './systemStructures';
+import { SystemStructureManager } from './SystemStructureManager';
 import { DEFAULT_SHIP_ID, getShipClassSpec } from './ships';
 import {
   DEBRIS_CONTACT_SHIP_RADIUS_M,
@@ -159,6 +157,10 @@ const _titleFwd = new THREE.Vector3(0, 0, -1);
 const _prevShipPos = new THREE.Vector3();
 const _prevBoltPos = new THREE.Vector3();
 const _debrisPos = new THREE.Vector3();
+const _corridorPoint = new THREE.Vector3();
+const _toShip = new THREE.Vector3();
+const _lateral = new THREE.Vector3();
+const _pushDir = new THREE.Vector3();
 const _debrisContact: MidDebrisContact = {
   index: 0,
   wx: 0,
@@ -233,13 +235,9 @@ export class SpaceSimEngine {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
-  private readonly station: Station;
-  /** Optional secondary Customs Outpost present in eligible lawful systems. */
-  private outpost: Station | null = null;
-  private outpostPosition: THREE.Vector3 | null = null;
+  private readonly structures = new SystemStructureManager();
   private dockedStructureId: StationStructureId = 'orbital_station';
   private autoDockStructureId: StationStructureId = 'orbital_station';
-  private approachedOutpostHailedSystemId: string | null = null;
   private readonly planetSystem: PlanetSystem;
   private readonly ship: ShipController;
   private readonly asteroids: AsteroidField;
@@ -307,7 +305,6 @@ export class SpaceSimEngine {
   private flightHeatDecayTimerSec = 0;
   private scanRng: () => number = Math.random;
   private spawnedBountyContractIds = new Set<string>();
-  private approachedStationHailedSystemId: string | null = null;
 
   private alertMessage: string | null = null;
   private alertTimer = 0;
@@ -374,12 +371,7 @@ export class SpaceSimEngine {
 
     this.camera = new THREE.PerspectiveCamera(66, width / height, 0.5, 160000);
 
-    this.station = new Station(
-      new THREE.Vector3(),
-      initialSystem.faction,
-      initialSystem.stationArchetype
-    );
-    this.scene.add(this.station.group);
+    this.scene.add(this.structures.group);
 
     this.planetSystem = new PlanetSystem(
       this.systemLayout,
@@ -442,48 +434,10 @@ export class SpaceSimEngine {
     this.systemLayout = generateSystemLayout(system);
     this.lockedWaypointId = 'station-bay';
 
-    const stPos = this.systemLayout.stationPosition;
-    const facing = this.systemLayout.stationBayFacing;
-    this.station.configure(system.faction, system.stationArchetype, system.stationName);
-    this.station.group.position.set(stPos.x, stPos.y, stPos.z);
-    this.station.group.lookAt(stPos.x + facing.x, stPos.y + facing.y, stPos.z + facing.z);
-    this.station.group.updateMatrixWorld(true);
-
-    // Spawn or dispose the secondary Customs Outpost deterministically for this system
-    this.disposeOutpost();
+    // Load and orient all dockable structures (main station + any secondary structures)
+    this.structures.load(system, this.systemLayout);
     this.dockedStructureId = 'orbital_station';
     this.autoDockStructureId = 'orbital_station';
-    this.approachedOutpostHailedSystemId = null;
-    const outpostPlacement = getSystemOutpostPlacement(system, this.systemLayout);
-    if (outpostPlacement) {
-      const outpostPos = new THREE.Vector3(
-        outpostPlacement.position.x,
-        outpostPlacement.position.y,
-        outpostPlacement.position.z
-      );
-      const outpost = new Station(
-        outpostPos,
-        system.faction,
-        system.stationArchetype,
-        'customs_outpost'
-      );
-      outpost.configure(
-        system.faction,
-        system.stationArchetype,
-        outpostPlacement.hudName,
-        'customs_outpost'
-      );
-      outpost.group.position.copy(outpostPos);
-      outpost.group.lookAt(
-        outpostPlacement.bayFacingTarget.x,
-        outpostPlacement.bayFacingTarget.y,
-        outpostPlacement.bayFacingTarget.z
-      );
-      outpost.group.updateMatrixWorld(true);
-      this.scene.add(outpost.group);
-      this.outpost = outpost;
-      this.outpostPosition = outpostPos;
-    }
 
     this.planetSystem.reset(this.systemLayout, system.sunLightHex);
     this.asteroids.reset(this.systemLayout.asteroidClusters, system.index, system.economy);
@@ -530,12 +484,16 @@ export class SpaceSimEngine {
       starProfile.binaryCompanion
     );
     this.particles.setSystemBackdrop(system);
-    this.particles.updateSunLightFocus(this.station.group.position);
+    this.particles.updateSunLightFocus(this.structures.getPrimaryPosition());
 
     if (resetShipToArrival) {
-      this.approachedStationHailedSystemId = null;
+      this.structures.resetApproachHails();
       const arrivalPose = randomizeArrival
-        ? generateRandomHyperspaceArrival(this.systemLayout, Math.random, this.outpostPosition)
+        ? generateRandomHyperspaceArrival(
+            this.systemLayout,
+            Math.random,
+            this.structures.getOutpostPosition()
+          )
         : {
             position: this.systemLayout.arrivalPosition,
             lookTarget: this.systemLayout.arrivalLookTarget,
@@ -638,11 +596,7 @@ export class SpaceSimEngine {
       this.applySystemLayout(meta.system, true, meta.system.index !== 0);
     } else {
       this.currentSystem = meta.system;
-      this.station.configure(
-        meta.system.faction,
-        meta.system.stationArchetype,
-        meta.system.stationName
-      );
+      this.structures.reconfigure(meta.system);
       const starProfile = resolveSystemStarProfile(meta.system);
       const skyVoidHex = computeStarSkyVoidHex(
         starProfile.starType,
@@ -846,73 +800,16 @@ export class SpaceSimEngine {
     this.emitHudSnapshot();
   }
 
-  private disposeOutpost(): void {
-    if (!this.outpost) return;
-    this.scene.remove(this.outpost.group);
-    this.outpost.dispose();
-    this.outpost = null;
-    this.outpostPosition = null;
-  }
-
-  private getStructureStation(structureId: StationStructureId): Station {
-    if (structureId === 'customs_outpost' && this.outpost) {
-      return this.outpost;
-    }
-    return this.station;
-  }
-
-  /** Picks the nearest dockable structure (main station or Customs Outpost) for approach & docking. */
-  private getNearestDockableStructure(): {
-    structureId: StationStructureId;
-    station: Station;
-    distanceMeters: number;
-  } {
-    const mainDist = this.ship.position.distanceTo(this.station.group.position);
-    if (this.outpost) {
-      const outpostDist = this.ship.position.distanceTo(this.outpost.group.position);
-      if (outpostDist < mainDist) {
-        return {
-          structureId: 'customs_outpost',
-          station: this.outpost,
-          distanceMeters: outpostDist,
-        };
-      }
-    }
-    return {
-      structureId: 'orbital_station',
-      station: this.station,
-      distanceMeters: mainDist,
-    };
-  }
-
   private getMassLockBodies(): MassLockBody[] {
-    const bodies: MassLockBody[] = [
-      {
-        id: 'station-bay',
-        name: this.station.name,
-        kind: 'bay',
-        position: this.station.group.position,
-        surfaceRadius: this.station.collisionRadius,
-      },
-      ...(this.outpost
-        ? [
-            {
-              id: 'customs-outpost-bay',
-              name: this.outpost.name,
-              kind: 'bay' as const,
-              position: this.outpost.group.position,
-              surfaceRadius: this.outpost.collisionRadius,
-            },
-          ]
-        : []),
-      {
-        id: 'local-star',
-        name: `${this.currentSystem.name.toUpperCase()} STAR`,
-        kind: 'star',
-        position: this.systemLayout.sunPosition,
-        surfaceRadius: this.systemLayout.sunRadius,
-      },
-    ];
+    const bodies: MassLockBody[] = [];
+    this.structures.appendMassLockBodies(bodies);
+    bodies.push({
+      id: 'local-star',
+      name: `${this.currentSystem.name.toUpperCase()} STAR`,
+      kind: 'star',
+      position: this.systemLayout.sunPosition,
+      surfaceRadius: this.systemLayout.sunRadius,
+    });
     for (const p of this.systemLayout.planets) {
       bodies.push({
         id: p.id,
@@ -991,7 +888,6 @@ export class SpaceSimEngine {
     structureId?: StationStructureId;
     pos: { x: number; y: number; z: number };
   }> {
-    const bay = this.station.getDockingBayWorldTransform();
     const list: Array<{
       id: string;
       name: string;
@@ -1001,31 +897,7 @@ export class SpaceSimEngine {
       faction?: FactionName;
       structureId?: StationStructureId;
       pos: { x: number; y: number; z: number };
-    }> = [
-      {
-        id: 'station-bay',
-        name: this.station.name,
-        kind: 'bay',
-        wpKind: 'station',
-        subtitle: `${getStationArchetypeLabel(this.currentSystem.stationArchetype)} · ${this.currentSystem.faction}`,
-        faction: this.currentSystem.faction,
-        structureId: 'orbital_station',
-        pos: bay.position,
-      },
-    ];
-    if (this.outpost) {
-      const outpostBay = this.outpost.getDockingBayWorldTransform();
-      list.push({
-        id: 'customs-outpost-bay',
-        name: this.outpost.name,
-        kind: 'bay',
-        wpKind: 'station',
-        subtitle: `Customs Outpost · ${this.currentSystem.faction}`,
-        faction: this.currentSystem.faction,
-        structureId: 'customs_outpost',
-        pos: outpostBay.position,
-      });
-    }
+    }> = this.structures.getWaypointEntries();
     for (const p of this.pirates.pirates) {
       if (p.destroyed) continue;
       list.push({
@@ -1179,7 +1051,7 @@ export class SpaceSimEngine {
   public toggleAutoDock(): void {
     if (this.phase !== 'playing' || this.isDocked || this.hyperspaceCountdown !== null) return;
     this.audio.unlock();
-    const nearest = this.getNearestDockableStructure();
+    const nearest = this.structures.getNearestDockable(this.ship.position);
     if (nearest.distanceMeters > AUTO_DOCK_MAX_RANGE_M) {
       this.setAlert('AUTO-DOCK UNAVAILABLE BEYOND 2.0 KM', 2.2);
       return;
@@ -1194,12 +1066,7 @@ export class SpaceSimEngine {
       this.autoDockStructureId = nearest.structureId;
       this.audio.playAutoDock();
       this.computer.speak(SHIP_COMPUTER_LINES.autoDockEngaged);
-      this.setAlert(
-        nearest.structureId === 'customs_outpost'
-          ? 'AUTO-DOCK ENGAGED — CUSTOMS OUTPOST BAY'
-          : 'AUTO-DOCK ENGAGED — GUIDING TO BAY',
-        2.5
-      );
+      this.setAlert(nearest.record.autoDockAlert, 2.5);
     } else {
       this.setAlert('AUTO-DOCK DISENGAGED', 1.6);
     }
@@ -1285,11 +1152,10 @@ export class SpaceSimEngine {
     this.autoDockActive = false;
 
     const launchedFrom = this.dockedStructureId;
-    const dockStation = this.getStructureStation(launchedFrom);
+    const dockRecord = this.structures.getStructureOrPrimary(launchedFrom);
     this.dockedStructureId = 'orbital_station';
-    const bay = dockStation.getDockingBayWorldTransform();
-    const clearance =
-      launchedFrom === 'customs_outpost' ? OUTPOST_CONFIG.undockClearanceM : 128;
+    const bay = dockRecord.getBayWorldTransform();
+    const clearance = dockRecord.undockClearanceM;
     this.ship.position.copy(bay.position).addScaledVector(bay.outwardNormal, clearance);
     const lookAway = this.ship.position.clone().addScaledVector(bay.outwardNormal, 140);
     const mat = new THREE.Matrix4().lookAt(this.ship.position, lookAway, new THREE.Vector3(0, 1, 0));
@@ -1309,10 +1175,12 @@ export class SpaceSimEngine {
     if (fromUserGesture) {
       this.audio.unlock();
     }
-    const resolvedId = resolveDockedStructureForSystem(this.currentSystem, requestedStructureId);
-    const dockStation = this.getStructureStation(resolvedId);
-    const bay = dockStation.getDockingBayWorldTransform();
-    const clearance = resolvedId === 'customs_outpost' ? OUTPOST_CONFIG.undockClearanceM : 128;
+    const dockRecord = this.structures.resolveDockedStructure(
+      this.currentSystem,
+      requestedStructureId
+    );
+    const bay = dockRecord.getBayWorldTransform();
+    const clearance = dockRecord.undockClearanceM;
 
     this.keysHeld.clear();
     this.resetMouseFlightInput();
@@ -1320,7 +1188,7 @@ export class SpaceSimEngine {
     this.nexusOpen = false;
     this.autoDockActive = false;
     this.isDocked = true;
-    this.dockedStructureId = resolvedId;
+    this.dockedStructureId = dockRecord.structureId;
     this.ship.position.copy(bay.position).addScaledVector(bay.outwardNormal, clearance);
     this.ship.velocity.set(0, 0, 0);
     this.ship.throttle = 0;
@@ -1373,8 +1241,8 @@ export class SpaceSimEngine {
 
   public triggerManualDockIfReady(): void {
     if (this.phase !== 'playing' || this.isDocked) return;
-    const nearest = this.getNearestDockableStructure();
-    const bay = nearest.station.getDockingBayWorldTransform();
+    const nearest = this.structures.getNearestDockable(this.ship.position);
+    const bay = nearest.record.getBayWorldTransform();
     this.ship.getForward(_fwd);
     const alignment = evaluateDockingAlignment({
       shipPos: this.ship.position,
@@ -1778,8 +1646,7 @@ export class SpaceSimEngine {
 
   private stepSimulation(dt: number): void {
     if (this.phase !== 'paused') {
-      this.station.update(dt, this.camera.position);
-      this.outpost?.update(dt, this.camera.position);
+      this.structures.update(dt, this.camera.position);
       this.planetSystem.update(dt, this.camera.position);
     }
 
@@ -1798,7 +1665,7 @@ export class SpaceSimEngine {
       this.ship.cockpitRig.visible = false;
       this.ship.shipGroup.visible = false;
       this.titleOrbitAngle += dt * 0.12;
-      const stPos = this.station.group.position;
+      const stPos = this.structures.getPrimaryPosition();
       this.particles.updateSunLightFocus(stPos);
       const primary = this.systemLayout.planets[0];
       // Frame the station from the outward-facing side so the primary planet looms majestically behind it
@@ -1845,17 +1712,20 @@ export class SpaceSimEngine {
     } else if (this.autoDockActive) {
       _prevShipPos.copy(this.ship.position);
       // Autopilot guidance: align to corridor staging point first if far/off-axis, then straight into bay
-      const autoDockStation = this.getStructureStation(this.autoDockStructureId);
-      const bay = autoDockStation.getDockingBayWorldTransform();
-      const corridorPoint = bay.position.clone().addScaledVector(bay.outwardNormal, 145);
+      const autoDockRecord = this.structures.getStructureOrPrimary(this.autoDockStructureId);
+      const bay = autoDockRecord.getBayWorldTransform();
+      _corridorPoint.copy(bay.position).addScaledVector(bay.outwardNormal, 145);
       const distToBay = this.ship.position.distanceTo(bay.position);
-      const distToCorridor = this.ship.position.distanceTo(corridorPoint);
-      const toShip = this.ship.position.clone().sub(bay.position);
-      const alongNormal = toShip.dot(bay.outwardNormal);
-      const lateral = toShip.clone().addScaledVector(bay.outwardNormal, -alongNormal).length();
+      const distToCorridor = this.ship.position.distanceTo(_corridorPoint);
+      _toShip.copy(this.ship.position).sub(bay.position);
+      const alongNormal = _toShip.dot(bay.outwardNormal);
+      const lateral = _lateral
+        .copy(_toShip)
+        .addScaledVector(bay.outwardNormal, -alongNormal)
+        .length();
 
       const useCorridor = alongNormal < 40 || (distToCorridor > 55 && lateral > 42);
-      const targetPos = useCorridor ? corridorPoint : bay.position;
+      const targetPos = useCorridor ? _corridorPoint : bay.position;
       const desiredSpeed =
         distToBay > 450 ? 150 : distToBay > 160 ? 95 : 46;
 
@@ -2164,7 +2034,7 @@ export class SpaceSimEngine {
 
   private updateContractBountySpawns(): void {
     if (this.isDocked || this.hyperspaceCountdown !== null || this.autoDockActive) return;
-    const stationDist = this.ship.position.distanceTo(this.station.group.position);
+    const stationDist = this.ship.position.distanceTo(this.structures.getPrimaryPosition());
     if (stationDist < 2600) return;
 
     for (const contract of this.activeContracts) {
@@ -2219,7 +2089,7 @@ export class SpaceSimEngine {
     const shouldSpawn = evaluateSecurityPirateSpawn({
       securityLevel: this.currentSystem.securityLevel,
       activePirateCount: this.pirates.getActiveCount(),
-      stationDistanceMeters: this.ship.position.distanceTo(this.station.group.position),
+      stationDistanceMeters: this.ship.position.distanceTo(this.structures.getPrimaryPosition()),
       isCruising: this.ship.cruiseActive,
       randomRoll: Math.random(),
       spawnCooldownRemainingSec: this.pirateCooldownTimer,
@@ -2250,7 +2120,7 @@ export class SpaceSimEngine {
     const evalRes = evaluateSecurityPatrolSpawn({
       securityLevel: this.currentSystem.securityLevel,
       activePatrolCount: this.patrols.getActiveCount(),
-      stationDistanceMeters: this.ship.position.distanceTo(this.station.group.position),
+      stationDistanceMeters: this.ship.position.distanceTo(this.structures.getPrimaryPosition()),
       randomRoll: Math.random(),
       formationRoll: Math.random(),
     });
@@ -2258,11 +2128,11 @@ export class SpaceSimEngine {
 
     this.ship.getForward(_fwd);
     // Anchor patrol wing around the Customs Outpost when within operational despawn range
+    const outpostPos = this.structures.getOutpostPosition();
     const outpostAnchor =
-      this.outpostPosition &&
-      this.ship.position.distanceTo(this.outpostPosition) <=
-        OUTPOST_CONFIG.patrolOutpostAnchorMaxRangeM
-        ? this.outpostPosition
+      outpostPos &&
+      this.ship.position.distanceTo(outpostPos) <= OUTPOST_CONFIG.patrolOutpostAnchorMaxRangeM
+        ? outpostPos
         : null;
     this.patrols.spawnPatrolWing(
       this.ship.position,
@@ -2355,7 +2225,10 @@ export class SpaceSimEngine {
     ).tierIndex;
     const hostility = this.factionHostility[nearestPatrol.faction] ?? 0;
 
-    const customsZoneMultiplier = isInsideCustomsZone(this.ship.position, this.outpostPosition)
+    const customsZoneMultiplier = isInsideCustomsZone(
+      this.ship.position,
+      this.structures.getOutpostPosition()
+    )
       ? OUTPOST_CONFIG.customsZoneScanMultiplier
       : 1;
 
@@ -2427,7 +2300,7 @@ export class SpaceSimEngine {
       economy: this.currentSystem.economy,
       securityLevel: this.currentSystem.securityLevel,
       activeCommercialCount: this.commercials.getActiveCount(),
-      stationDistanceMeters: this.ship.position.distanceTo(this.station.group.position),
+      stationDistanceMeters: this.ship.position.distanceTo(this.structures.getPrimaryPosition()),
       randomRoll: Math.random(),
     });
     if (!evalRes.shouldSpawn) return;
@@ -2716,8 +2589,11 @@ export class SpaceSimEngine {
       }
     }
 
-    const nearest = this.getNearestDockableStructure();
-    const bay = nearest.station.getDockingBayWorldTransform();
+    const nearest = this.structures.getNearestDockable(this.ship.position);
+    const nearestStructureId = nearest.structureId;
+    const nearestDistanceM = nearest.distanceMeters;
+    const nearestCollisionRadiusM = nearest.record.collisionRadius;
+    const bay = nearest.record.getBayWorldTransform();
     this.ship.getForward(_fwd);
     const docking = evaluateDockingAlignment({
       shipPos: this.ship.position,
@@ -2727,35 +2603,25 @@ export class SpaceSimEngine {
       bayOutwardNormal: bay.outwardNormal,
     });
 
-    const mainStationDist = this.ship.position.distanceTo(this.station.group.position);
-    if (
-      mainStationDist <= 4500 &&
-      this.approachedStationHailedSystemId !== this.currentSystem.id
-    ) {
-      this.approachedStationHailedSystemId = this.currentSystem.id;
-      const rep = this.factionReputation[this.currentSystem.faction] ?? 0;
-      const hail = getApproachCommsHail(this.currentSystem, rep);
-      this.setAlert(hail.banner, 4.2);
-      this.computer.speak(hail.spoken);
-    } else if (
-      this.outpost &&
-      nearest.structureId === 'customs_outpost' &&
-      nearest.distanceMeters <= OUTPOST_CONFIG.dockApproachHailRangeM &&
-      this.approachedOutpostHailedSystemId !== this.currentSystem.id
-    ) {
-      this.approachedOutpostHailedSystemId = this.currentSystem.id;
-      this.setAlert(
-        `${this.currentSystem.faction.toUpperCase()} CUSTOMS OUTPOST — DOCK TO SETTLE WARRANTS`,
-        3.6
-      );
+    const hail = this.structures.evaluateApproachHail(
+      this.currentSystem,
+      this.ship.position,
+      nearestStructureId,
+      this.factionReputation[this.currentSystem.faction] ?? 0
+    );
+    if (hail) {
+      this.setAlert(hail.banner, hail.durationSec);
+      if (hail.spoken) {
+        this.computer.speak(hail.spoken);
+      }
     }
 
     const prox = evaluateProximityWarning({
       shipSpeedMps: this.ship.velocity.length(),
       nearestAsteroidClearanceM: nearestClearance,
       nearestAsteroidClosingMps: nearestClosing,
-      stationDistanceM: nearest.distanceMeters,
-      stationCollisionRadiusM: nearest.station.collisionRadius,
+      stationDistanceM: nearestDistanceM,
+      stationCollisionRadiusM: nearestCollisionRadiusM,
       docking,
     });
 
@@ -2831,8 +2697,8 @@ export class SpaceSimEngine {
       }
     }
 
-    const nearest = this.getNearestDockableStructure();
-    const bay = nearest.station.getDockingBayWorldTransform();
+    const nearest = this.structures.getNearestDockable(this.ship.position);
+    const bay = nearest.record.getBayWorldTransform();
     this.ship.getForward(_fwd);
     const docking = evaluateDockingAlignment({
       shipPos: this.ship.position,
@@ -2850,20 +2716,16 @@ export class SpaceSimEngine {
     const distToStation = nearest.distanceMeters;
     if (
       !this.autoDockActive &&
-      distToStation < nearest.station.collisionRadius &&
+      distToStation < nearest.record.collisionRadius &&
       !docking.isInsideBay &&
       !docking.isCorridorAligned
     ) {
-      const pushDir = this.ship.position
-        .clone()
-        .sub(nearest.station.group.position)
-        .normalize();
-      this.ship.position.copy(nearest.station.group.position).addScaledVector(
-        pushDir,
-        nearest.station.collisionRadius + 4
-      );
+      _pushDir.copy(this.ship.position).sub(nearest.record.position).normalize();
+      this.ship.position
+        .copy(nearest.record.position)
+        .addScaledVector(_pushDir, nearest.record.collisionRadius + 4);
       const impactSpeed = this.ship.velocity.length();
-      this.ship.velocity.reflect(pushDir).multiplyScalar(0.45);
+      this.ship.velocity.reflect(_pushDir).multiplyScalar(0.45);
       const dmg = computeCollisionDamage(impactSpeed, 1.1);
       if (dmg > 0) {
         this.handleHullImpact(dmg, this.ship.position);
@@ -3037,12 +2899,8 @@ export class SpaceSimEngine {
     hostileMarkers: ScreenHostileMarker[];
     docking: ReturnType<typeof evaluateDockingAlignment>;
   } {
-    const nearestDock = this.getNearestDockableStructure();
-    const activeDockBay = nearestDock.station.getDockingBayWorldTransform();
-    const bay =
-      nearestDock.structureId === 'orbital_station'
-        ? activeDockBay
-        : this.station.getDockingBayWorldTransform();
+    const nearestDock = this.structures.getNearestDockable(this.ship.position);
+    const activeDockBay = nearestDock.record.getBayWorldTransform();
     this.ship.getForward(_fwd);
     this.ship.getRight(_right);
     this.ship.getUp(_up);
@@ -3058,54 +2916,18 @@ export class SpaceSimEngine {
     const radarRange = 2200;
     const blips: RadarBlip[] = [];
 
-    _toTarget.copy(this.station.group.position).sub(this.ship.position);
-    blips.push(
-      projectToRadarBlip({
-        id: 'station-main',
-        kind: 'station',
-        worldOffset: _toTarget,
-        shipRight: _right,
-        shipUp: _up,
-        shipForward: _fwd,
-        radarRange,
-      })
-    );
-
-    _toTarget.copy(bay.position).sub(this.ship.position);
-    blips.push(
-      projectToRadarBlip({
-        id: 'station-bay',
-        kind: 'bay',
-        worldOffset: _toTarget,
-        shipRight: _right,
-        shipUp: _up,
-        shipForward: _fwd,
-        radarRange,
-      })
-    );
-
-    if (this.outpost) {
-      const outpostBay =
-        nearestDock.structureId === 'customs_outpost'
-          ? activeDockBay
-          : this.outpost.getDockingBayWorldTransform();
-      _toTarget.copy(this.outpost.group.position).sub(this.ship.position);
-      blips.push(
-        projectToRadarBlip({
-          id: 'customs-outpost-main',
-          kind: 'station',
-          worldOffset: _toTarget,
-          shipRight: _right,
-          shipUp: _up,
-          shipForward: _fwd,
-          radarRange,
-        })
+    const structureRadarEntries = this.structures.getRadarEntries();
+    for (let i = 0; i < structureRadarEntries.length; i++) {
+      const entry = structureRadarEntries[i];
+      _toTarget.set(
+        entry.pos.x - this.ship.position.x,
+        entry.pos.y - this.ship.position.y,
+        entry.pos.z - this.ship.position.z
       );
-      _toTarget.copy(outpostBay.position).sub(this.ship.position);
       blips.push(
         projectToRadarBlip({
-          id: 'customs-outpost-bay',
-          kind: 'bay',
+          id: entry.id,
+          kind: entry.kind,
           worldOffset: _toTarget,
           shipRight: _right,
           shipUp: _up,
@@ -3421,7 +3243,7 @@ export class SpaceSimEngine {
       this.radar.render(blips, target?.id ?? null);
     }
 
-    const nearestDock = this.getNearestDockableStructure();
+    const nearestDock = this.structures.getNearestDockable(this.ship.position);
     const canAutoDock =
       this.phase === 'playing' &&
       !this.isDocked &&
@@ -3471,8 +3293,7 @@ export class SpaceSimEngine {
       currentStationArchetype: this.currentSystem.stationArchetype,
       currentStationName: this.currentSystem.stationName,
       dockedStructureId: this.dockedStructureId,
-      dockingTargetName:
-        nearestDock.structureId === 'customs_outpost' ? 'Customs Outpost' : undefined,
+      dockingTargetName: nearestDock.record.dockingTargetName,
       currentStellarClass: this.currentSystem.stellarClass,
       currentAnomalyType: this.currentSystem.anomalyType,
       currentAnomalyName: this.currentSystem.anomalyName ?? null,
@@ -3530,8 +3351,7 @@ export class SpaceSimEngine {
     clearTimeout(this.frameId);
     this.reducedMotionQuery?.removeEventListener?.('change', this.onReducedMotionChange);
     this.cleanupListeners();
-    this.disposeOutpost();
-    this.station.dispose();
+    this.structures.dispose();
     this.computer.stop();
     this.audio.dispose();
     this.renderer.dispose();

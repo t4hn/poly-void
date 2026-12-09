@@ -950,13 +950,20 @@ export class Station {
     }
   }
 
+  public getDockingBayWorldTransformInto(
+    posOut: THREE.Vector3,
+    normalOut: THREE.Vector3
+  ): void {
+    this.group.updateMatrixWorld(true);
+    this.bayAnchor.getWorldPosition(posOut);
+    normalOut.set(0, 0, 1).transformDirection(this.bayAnchor.matrixWorld).normalize();
+  }
+
   public getDockingBayWorldTransform(): {
     position: THREE.Vector3;
     outwardNormal: THREE.Vector3;
   } {
-    this.group.updateMatrixWorld(true);
-    this.bayAnchor.getWorldPosition(_bayWorldPos);
-    _bayNormal.set(0, 0, 1).transformDirection(this.bayAnchor.matrixWorld).normalize();
+    this.getDockingBayWorldTransformInto(_bayWorldPos, _bayNormal);
     return {
       position: _bayWorldPos.clone(),
       outwardNormal: _bayNormal.clone(),

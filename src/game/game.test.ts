@@ -298,7 +298,20 @@ import {
   selectNexusOverview,
   selectNexusShipDetails,
 } from './nexus';
-import type { HudSnapshot, TradingState } from './types';
+import * as THREE from 'three';
+import {
+  STRUCTURE_BUILDERS,
+  STRUCTURE_TYPE_ORDER,
+  SystemStructureManager,
+  buildStructureMassLockBodies,
+  buildStructureRadarEntries,
+  buildStructureWaypointEntries,
+  planSystemStructures,
+  selectNearestStructure,
+  type StructureFactory,
+  type StructureInstanceLike,
+} from './SystemStructureManager';
+import type { HudSnapshot, StationMeshVariant, TradingState } from './types';
 
 test('throttle clamps cleanly between reverse limit and 100%', () => {
   assert.equal(clampThrottle(1.4), THROTTLE_MAX);
@@ -6266,3 +6279,416 @@ test('Customs Outpost Phase 5: NEXUS Sector DB exposes hasCustomsOutpost and Ove
   assert.equal(mainOverview.vesselInfo.locationLabel.includes('Customs Outpost'), false);
   assert.equal(mainOverview.systemInfo.dockedStationName, outpostSys.stationName);
 });
+
+function createFakeStructureFactory(): {
+  factory: StructureFactory;
+  created: Array<{
+    name: string;
+    meshVariant: StationMeshVariant;
+    disposedCount: number;
+    updateCount: number;
+    configureCount: number;
+  }>;
+} {
+  const created: Array<{
+    name: string;
+    meshVariant: StationMeshVariant;
+    disposedCount: number;
+    updateCount: number;
+    configureCount: number;
+  }> = [];
+
+  const factory: StructureFactory = (position, _faction, _archetype, meshVariant) => {
+    const group = new THREE.Group();
+    group.position.copy(position);
+    const tracker = {
+      name: '',
+      meshVariant,
+      disposedCount: 0,
+      updateCount: 0,
+      configureCount: 0,
+    };
+    created.push(tracker);
+
+    const bayLocalOffset = new THREE.Vector3(
+      0,
+      0,
+      meshVariant === 'customs_outpost' ? OUTPOST_CONFIG.bayFrontZ : 112
+    );
+
+    const instance: StructureInstanceLike = {
+      group,
+      name: '',
+      collisionRadius:
+        meshVariant === 'customs_outpost' ? OUTPOST_CONFIG.collisionRadiusM : 152,
+      configure(_f, _a, stationName, nextVariant) {
+        tracker.configureCount++;
+        if (stationName) {
+          this.name = stationName;
+          tracker.name = stationName;
+        }
+        if (nextVariant) {
+          tracker.meshVariant = nextVariant;
+          this.collisionRadius =
+            nextVariant === 'customs_outpost' ? OUTPOST_CONFIG.collisionRadiusM : 152;
+        }
+      },
+      update() {
+        tracker.updateCount++;
+      },
+      getDockingBayWorldTransformInto(posOut, normalOut) {
+        group.updateMatrixWorld(true);
+        posOut.copy(bayLocalOffset).applyMatrix4(group.matrixWorld);
+        normalOut.set(0, 0, 1).transformDirection(group.matrixWorld).normalize();
+      },
+      getDockingBayWorldTransform() {
+        const posOut = new THREE.Vector3();
+        const normalOut = new THREE.Vector3();
+        this.getDockingBayWorldTransformInto(posOut, normalOut);
+        return { position: posOut, outwardNormal: normalOut };
+      },
+      dispose() {
+        tracker.disposedCount++;
+      },
+    };
+    return instance;
+  };
+
+  return { factory, created };
+}
+
+test('SystemStructureManager Phase 2: getSystemStructures and planSystemStructures literal positions, lookTargets, and specs across main-only and outpost systems', () => {
+  const sector = generateGalaxySector(1984);
+  const altair = sector.find((s) => s.id === 'sys-0')!;
+  const hyperion = sector.find((s) => s.id === 'sys-6')!;
+  const ceres = sector.find((s) => s.id === 'sys-1')!;
+
+  assert.deepEqual(STRUCTURE_TYPE_ORDER, ['orbital_station', 'customs_outpost']);
+
+  // High Security lawful system (Altair Prime): orbital_station + customs_outpost
+  const altairSummaries = getSystemStructures(altair);
+  assert.deepEqual(
+    altairSummaries.map((s) => s.id),
+    ['orbital_station', 'customs_outpost']
+  );
+  const altairPlans = planSystemStructures(altair, generateSystemLayout(altair));
+  assert.equal(altairPlans.length, 2);
+  assert.equal(altairPlans[0].structureId, 'orbital_station');
+  assert.equal(
+    altairPlans[0].displayName,
+    'ALTAIR PRIME ORBITAL // ELYSIAN COMMONWEALTH AGRARIAN BIOSPHERE'
+  );
+  assert.equal(altairPlans[0].waypointId, 'station-bay');
+  assert.equal(altairPlans[0].radarMainId, 'station-main');
+  assert.equal(altairPlans[0].radarBayId, 'station-bay');
+  assert.equal(altairPlans[0].undockClearanceM, 128);
+  assert.equal(altairPlans[0].approachHailRangeM, 4500);
+  assert.equal(altairPlans[0].dockingTargetName, undefined);
+  assert.equal(Math.round(altairPlans[0].position.x), 29743);
+  assert.equal(Math.round(altairPlans[0].position.y), 787);
+  assert.equal(Math.round(altairPlans[0].position.z), 16451);
+  assert.equal(Math.round(altairPlans[0].lookTarget.x), 29743);
+
+  assert.equal(altairPlans[1].structureId, 'customs_outpost');
+  assert.equal(
+    altairPlans[1].displayName,
+    'ALTAIR PRIME CUSTOMS OUTPOST // THE ELYSIAN COMMONWEALTH'
+  );
+  assert.equal(altairPlans[1].subtitle, 'Customs Outpost · The Elysian Commonwealth');
+  assert.equal(altairPlans[1].waypointId, 'customs-outpost-bay');
+  assert.equal(altairPlans[1].radarMainId, 'customs-outpost-main');
+  assert.equal(altairPlans[1].radarBayId, 'customs-outpost-bay');
+  assert.equal(altairPlans[1].undockClearanceM, 122);
+  assert.equal(altairPlans[1].approachHailRangeM, 3600);
+  assert.equal(altairPlans[1].dockingTargetName, 'Customs Outpost');
+  assert.deepEqual(altairPlans[1].position, { x: 24830, y: 874, z: 12463 });
+  assert.deepEqual(altairPlans[1].lookTarget, { x: 20007, y: 842, z: 20613 });
+
+  // Medium Security lawful system with outpost (Hyperion)
+  const hyperionPlans = planSystemStructures(hyperion, generateSystemLayout(hyperion));
+  assert.deepEqual(
+    hyperionPlans.map((p) => p.structureId),
+    ['orbital_station', 'customs_outpost']
+  );
+  assert.deepEqual(hyperionPlans[1].position, { x: -22433, y: 541, z: 20959 });
+  assert.deepEqual(hyperionPlans[1].lookTarget, { x: -29449, y: 516, z: 14042 });
+
+  // Anarchy system without outpost (Ceres): main orbital_station only
+  const ceresSummaries = getSystemStructures(ceres);
+  assert.deepEqual(
+    ceresSummaries.map((s) => s.id),
+    ['orbital_station']
+  );
+  const ceresPlans = planSystemStructures(ceres, generateSystemLayout(ceres));
+  assert.equal(ceresPlans.length, 1);
+  assert.equal(ceresPlans[0].structureId, 'orbital_station');
+  assert.equal(ceresPlans[0].displayName, 'CERES ORBITAL // REACH FEDERATION ORBITAL REFINERY');
+  assert.equal(ceresPlans[0].subtitle, 'Orbital Refinery · The Reach Federation');
+  assert.equal(Math.round(ceresPlans[0].position.x), -4205);
+  assert.equal(Math.round(ceresPlans[0].position.y), -567);
+  assert.equal(Math.round(ceresPlans[0].position.z), 36789);
+});
+
+test('SystemStructureManager Phase 2: nearest-structure selection handles closer-to-main, closer-to-outpost, exact equidistant tie, no outpost, and scratch reuse', () => {
+  const structures = [
+    { structureId: 'orbital_station' as const, position: { x: 0, y: 0, z: 0 } },
+    { structureId: 'customs_outpost' as const, position: { x: 6000, y: 0, z: 0 } },
+  ];
+
+  // Closer to main station
+  const nearMain = selectNearestStructure({ x: 1200, y: 0, z: 0 }, structures)!;
+  assert.equal(nearMain.structureId, 'orbital_station');
+  assert.equal(nearMain.distanceMeters, 1200);
+
+  // Closer to customs outpost
+  const nearOutpost = selectNearestStructure({ x: 4500, y: 0, z: 0 }, structures)!;
+  assert.equal(nearOutpost.structureId, 'customs_outpost');
+  assert.equal(nearOutpost.distanceMeters, 1500);
+
+  // Exact equidistant tie must favor orbital_station (strict `<` semantics)
+  const equidistant = selectNearestStructure({ x: 3000, y: 400, z: -200 }, structures)!;
+  assert.equal(equidistant.structureId, 'orbital_station');
+  assert.equal(equidistant.distanceMeters, Math.hypot(3000, 400, -200));
+
+  // Scratch result reuse (zero allocation)
+  const scratch = {
+    structureId: 'orbital_station' as const,
+    record: structures[0],
+    distanceMeters: 0,
+  };
+  const reused = selectNearestStructure({ x: 5200, y: 0, z: 0 }, structures, scratch);
+  assert.equal(reused, scratch);
+  assert.equal(scratch.structureId, 'customs_outpost');
+  assert.equal(scratch.distanceMeters, 800);
+
+  // System with no outpost always resolves to orbital_station
+  const mainOnly = [structures[0]];
+  const farShip = selectNearestStructure({ x: 9500, y: 0, z: 0 }, mainOnly)!;
+  assert.equal(farShip.structureId, 'orbital_station');
+  assert.equal(farShip.distanceMeters, 9500);
+
+  // Live manager reuses the exact same scratch object reference across calls
+  const sector = generateGalaxySector(1984);
+  const altair = sector.find((s) => s.id === 'sys-0')!;
+  const { factory } = createFakeStructureFactory();
+  const mgr = new SystemStructureManager(factory);
+  mgr.load(altair, generateSystemLayout(altair));
+  const firstRef = mgr.getNearestDockable({ x: 29700, y: 787, z: 16450 });
+  assert.equal(firstRef.structureId, 'orbital_station');
+  const secondRef = mgr.getNearestDockable({ x: 24830, y: 874, z: 12463 });
+  assert.equal(secondRef, firstRef);
+  assert.equal(secondRef.structureId, 'customs_outpost');
+  assert.equal(secondRef.distanceMeters, 0);
+  mgr.dispose();
+});
+
+test('SystemStructureManager Phase 2: mass-lock bodies, waypoint ordering, target lookup, and radar entries match exact ids, labels, and structureIds', () => {
+  const sector = generateGalaxySector(1984);
+  const altair = sector.find((s) => s.id === 'sys-0')!;
+  const ceres = sector.find((s) => s.id === 'sys-1')!;
+  const { factory } = createFakeStructureFactory();
+  const mgr = new SystemStructureManager(factory);
+
+  // Pure helper checks
+  const pureMass = buildStructureMassLockBodies([
+    {
+      structureId: 'orbital_station',
+      waypointId: 'station-bay',
+      name: 'MAIN',
+      position: { x: 1, y: 2, z: 3 },
+      collisionRadius: 152,
+    },
+    {
+      structureId: 'customs_outpost',
+      waypointId: 'customs-outpost-bay',
+      name: 'OUTPOST',
+      position: { x: 4, y: 5, z: 6 },
+      collisionRadius: 205,
+    },
+  ]);
+  assert.deepEqual(
+    pureMass.map((b) => ({ id: b.id, kind: b.kind, surfaceRadius: b.surfaceRadius })),
+    [
+      { id: 'station-bay', kind: 'bay', surfaceRadius: 152 },
+      { id: 'customs-outpost-bay', kind: 'bay', surfaceRadius: 205 },
+    ]
+  );
+
+  const pureWaypoints = buildStructureWaypointEntries([
+    {
+      structureId: 'orbital_station',
+      waypointId: 'station-bay',
+      name: 'MAIN',
+      subtitle: 'Sub A',
+      faction: 'The Elysian Commonwealth',
+      bayPosition: { x: 10, y: 0, z: 0 },
+    },
+  ]);
+  assert.deepEqual(pureWaypoints, [
+    {
+      id: 'station-bay',
+      name: 'MAIN',
+      kind: 'bay',
+      wpKind: 'station',
+      subtitle: 'Sub A',
+      faction: 'The Elysian Commonwealth',
+      structureId: 'orbital_station',
+      pos: { x: 10, y: 0, z: 0 },
+    },
+  ]);
+
+  const pureRadar = buildStructureRadarEntries([
+    {
+      structureId: 'orbital_station',
+      radarMainId: 'station-main',
+      radarBayId: 'station-bay',
+      position: { x: 0, y: 0, z: 0 },
+      bayPosition: { x: 0, y: 0, z: 112 },
+    },
+  ]);
+  assert.deepEqual(
+    pureRadar.map((r) => ({ id: r.id, kind: r.kind, structureId: r.structureId })),
+    [
+      { id: 'station-main', kind: 'station', structureId: 'orbital_station' },
+      { id: 'station-bay', kind: 'bay', structureId: 'orbital_station' },
+    ]
+  );
+
+  // Live manager with outpost (Altair Prime)
+  mgr.load(altair, generateSystemLayout(altair));
+  const altairMassLock = mgr.getMassLockBodies();
+  assert.deepEqual(
+    altairMassLock.map((b) => b.id),
+    ['station-bay', 'customs-outpost-bay']
+  );
+  assert.equal(altairMassLock[0].surfaceRadius, 152);
+  assert.equal(altairMassLock[1].surfaceRadius, OUTPOST_CONFIG.collisionRadiusM);
+
+  const altairWaypoints = mgr.getWaypointEntries();
+  assert.deepEqual(
+    altairWaypoints.map((w) => ({
+      id: w.id,
+      kind: w.kind,
+      wpKind: w.wpKind,
+      structureId: w.structureId,
+      subtitle: w.subtitle,
+    })),
+    [
+      {
+        id: 'station-bay',
+        kind: 'bay',
+        wpKind: 'station',
+        structureId: 'orbital_station',
+        subtitle: 'Agrarian Biosphere · The Elysian Commonwealth',
+      },
+      {
+        id: 'customs-outpost-bay',
+        kind: 'bay',
+        wpKind: 'station',
+        structureId: 'customs_outpost',
+        subtitle: 'Customs Outpost · The Elysian Commonwealth',
+      },
+    ]
+  );
+
+  const outpostTarget = mgr.getTargetEntry('customs-outpost-bay');
+  assert.ok(outpostTarget);
+  assert.equal(outpostTarget.structureId, 'customs_outpost');
+  assert.equal(mgr.getTargetEntry('nonexistent-bay'), null);
+
+  const altairRadar = mgr.getRadarEntries();
+  assert.deepEqual(
+    altairRadar.map((r) => ({ id: r.id, kind: r.kind, structureId: r.structureId })),
+    [
+      { id: 'station-main', kind: 'station', structureId: 'orbital_station' },
+      { id: 'station-bay', kind: 'bay', structureId: 'orbital_station' },
+      { id: 'customs-outpost-main', kind: 'station', structureId: 'customs_outpost' },
+      { id: 'customs-outpost-bay', kind: 'bay', structureId: 'customs_outpost' },
+    ]
+  );
+  assert.equal(mgr.getDockingTargetName('orbital_station'), undefined);
+  assert.equal(mgr.getDockingTargetName('customs_outpost'), 'Customs Outpost');
+
+  // Live manager without outpost (Ceres)
+  mgr.load(ceres, generateSystemLayout(ceres));
+  assert.deepEqual(
+    mgr.getMassLockBodies().map((b) => b.id),
+    ['station-bay']
+  );
+  assert.deepEqual(
+    mgr.getWaypointEntries().map((w) => w.id),
+    ['station-bay']
+  );
+  assert.deepEqual(
+    mgr.getRadarEntries().map((r) => r.id),
+    ['station-main', 'station-bay']
+  );
+  assert.equal(mgr.getStructure('customs_outpost'), null);
+  assert.equal(mgr.getOutpostPosition(), null);
+  assert.equal(mgr.getStructureOrPrimary('customs_outpost').structureId, 'orbital_station');
+  mgr.dispose();
+});
+
+test('SystemStructureManager Phase 2: headless lifecycle disposes all structures on system change and dispose(), updates every structure, and preserves approach hail rules', () => {
+  const sector = generateGalaxySector(1984);
+  const altair = sector.find((s) => s.id === 'sys-0')!;
+  const ceres = sector.find((s) => s.id === 'sys-1')!;
+  const { factory, created } = createFakeStructureFactory();
+  const mgr = new SystemStructureManager(factory);
+
+  mgr.load(altair, generateSystemLayout(altair));
+  assert.equal(created.length, 2);
+  assert.equal(mgr.group.children.length, 2);
+  assert.ok(mgr.getAnchorPosition('customs_outpost'));
+  assert.equal(mgr.getAnchorPosition('customs_outpost'), mgr.getOutpostPosition());
+
+  // Per-frame update propagates to every live structure
+  mgr.update(0.016, new THREE.Vector3());
+  assert.equal(created[0].updateCount, 1);
+  assert.equal(created[1].updateCount, 1);
+
+  // Approach hail fires once per structure with canonical precedence
+  const outpostPos = mgr.getOutpostPosition()!;
+  const outpostHail = mgr.evaluateApproachHail(altair, outpostPos, 'customs_outpost', 0);
+  assert.ok(outpostHail);
+  assert.equal(
+    outpostHail.banner,
+    'THE ELYSIAN COMMONWEALTH CUSTOMS OUTPOST — DOCK TO SETTLE WARRANTS'
+  );
+  assert.equal(outpostHail.durationSec, 3.6);
+  assert.equal(outpostHail.spoken, null);
+  // Second check in same system does not re-fire
+  assert.equal(mgr.evaluateApproachHail(altair, outpostPos, 'customs_outpost', 0), null);
+
+  // Main station hail fires when within 4500m and carries spoken comms
+  const mainPos = mgr.getPrimaryPosition();
+  const mainHail = mgr.evaluateApproachHail(altair, mainPos, 'orbital_station', 0);
+  assert.ok(mainHail);
+  assert.equal(mainHail.durationSec, 4.2);
+  assert.ok(mainHail.spoken);
+  assert.equal(mgr.evaluateApproachHail(altair, mainPos, 'orbital_station', 0), null);
+
+  // Auto-dock alerts from builder table match verbatim strings
+  assert.equal(
+    STRUCTURE_BUILDERS.orbital_station.autoDockAlert,
+    'AUTO-DOCK ENGAGED — GUIDING TO BAY'
+  );
+  assert.equal(
+    STRUCTURE_BUILDERS.customs_outpost.autoDockAlert,
+    'AUTO-DOCK ENGAGED — CUSTOMS OUTPOST BAY'
+  );
+
+  // Loading a new system disposes both prior structures and spawns only Ceres main station
+  mgr.load(ceres, generateSystemLayout(ceres));
+  assert.equal(created[0].disposedCount, 1);
+  assert.equal(created[1].disposedCount, 1);
+  assert.equal(created.length, 3);
+  assert.equal(mgr.group.children.length, 1);
+
+  // Final dispose releases remaining structure and clears scene group
+  mgr.dispose();
+  assert.equal(created[2].disposedCount, 1);
+  assert.equal(mgr.group.children.length, 0);
+  assert.equal(mgr.getStructures().length, 0);
+});
+
